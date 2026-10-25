@@ -30,6 +30,21 @@ namespace Antmicro.Renode.Peripherals.CPU
 {
     public abstract class BaseRiscV : TranslationCPU, IPeripheralContainer<ICFU, NumberRegistrationPoint<int>>, IPeripheralContainer<IIndirectCSRPeripheral, BusRangeRegistration>, IRegisterablePeripheral<ExternalPMPBase, NullRegistrationPoint>, ICPUWithPostGprAccessHooks, ICPUWithNMI, ICPUWithDirtyAdressesSharing
     {
+        public static int GetRd(ulong opcode)
+        {
+            return (int)BitHelper.GetValue(opcode, 7, 5);
+        }
+
+        public static int GetRs1(ulong opcode)
+        {
+            return (int)BitHelper.GetValue(opcode, 15, 5);
+        }
+
+        public static int GetRs2(ulong opcode)
+        {
+            return (int)BitHelper.GetValue(opcode, 20, 5);
+        }
+
         public void Register(ICFU cfu, NumberRegistrationPoint<int> registrationPoint)
         {
             var isRegistered = ChildCollection.Where(x => x.Value.Equals(cfu)).Select(x => x.Key).ToList();
@@ -280,6 +295,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 simpleCSRs[key] = 0;
             }
+            AndesExtension?.Reset();
             UserState.Clear();
             SetPCFromResetVector();
             TlibSetPmpaddrBits(PMPNumberOfAddrBits);
@@ -309,6 +325,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public uint VectorElementMaxWidth
         {
+            get => vectorElementMaxWidth;
             set
             {
                 if(!SupportsInstructionSet(InstructionSet.V))
@@ -319,6 +336,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     throw new RecoverableException($"Attempted to set Vector Element Max Width (ELEN), but {value} is not a valid value");
                 }
+                vectorElementMaxWidth = value;
             }
         }
 
@@ -456,6 +474,8 @@ namespace Antmicro.Renode.Peripherals.CPU
         public uint PMPEntryCount { get; }
 
         public IEnumerable<InstructionSet> ArchitectureSets => architectureDecoder.InstructionSets;
+
+        public Andes_AndeStarV5Extension AndesExtension => architectureDecoder.AndesExtension;
 
         public override Endianess DisassemblyHexFormatting => Endianess.LittleEndian;
 
@@ -626,7 +646,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 return false;
             }
-            WriteCSR((ulong)register, value);
+            WriteCSRInner((ulong)register, value);
             return true;
         }
 
@@ -718,6 +738,17 @@ namespace Antmicro.Renode.Peripherals.CPU
         protected void PCWritten()
         {
             pcWrittenFlag = true;
+        }
+
+        protected virtual void PicFastInterruptCaptureInner()
+        {
+            this.ErrorLog("Attempted to call unimplemeneted {0}", nameof(PicFastInterruptCaptureInner));
+        }
+
+        [Export]
+        protected void PicFastInterruptCapture()
+        {
+            PicFastInterruptCaptureInner();
         }
 
         protected virtual void PreStackAccessHook(ulong address, uint width, bool isWrite)
@@ -1129,7 +1160,12 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private void WriteCSR(ulong csr, ulong value)
         {
-            WriteCSRInner(csr, value);
+            // CSR instructions terminate the translation block, so their callbacks can safely
+            // pause the machine to update memory mappings.
+            using(ObtainGenericPauseGuard())
+            {
+                WriteCSRInner(csr, value);
+            }
         }
 
         private List<GDBFeatureDescriptor> gdbFeatures = new List<GDBFeatureDescriptor>();
@@ -1141,6 +1177,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         private CoreLocalInterruptController clic;
 
+        private uint vectorElementMaxWidth = 64;
         private ExternalPMPBase externalPMP;
 
         private bool pcWrittenFlag;
@@ -1450,6 +1487,8 @@ namespace Antmicro.Renode.Peripherals.CPU
                 get => standardExtensions;
             }
 
+            public Andes_AndeStarV5Extension AndesExtension => andesExtension;
+
             private void Decode(string architectureString)
             {
                 // Example cpuType string we would like to handle here: "rv64gcv_zba_zbb_zbc_zbs_xcustom".
@@ -1569,7 +1608,36 @@ namespace Antmicro.Renode.Peripherals.CPU
                     break;
                 case "SMEPMP": standardExtensions.Add(StandardInstructionSetExtensions.SMEPMP); break;
                 case "SSCOFPMF": standardExtensions.Add(StandardInstructionSetExtensions.SSCOFPMF); break;
-                case "XANDES": Andes_AndeStarV5Extension.RegisterIn(machine, (RiscV32)parent); break;
+                case "XANDES":
+                case "XANDESPERF": GetAndesExtension().RegisterPerformanceInstructions(); break;
+                case "XANDESBFHCVT":
+                    instructionSets.Add(InstructionSet.F);
+                    GetAndesExtension().RegisterBFloat16();
+                    break;
+                case "XANDESVBFHCVT":
+                    instructionSets.Add(InstructionSet.V);
+                    GetAndesExtension().RegisterBFloat16();
+                    break;
+                case "XANDESVSINTLOAD":
+                    instructionSets.Add(InstructionSet.V);
+                    GetAndesExtension().RegisterPackedInt4Loads();
+                    break;
+                case "XANDESVPACKFPH":
+                    instructionSets.Add(InstructionSet.V);
+                    GetAndesExtension().RegisterPackedFloat16();
+                    break;
+                case "XANDESVDOT":
+                    instructionSets.Add(InstructionSet.V);
+                    GetAndesExtension().RegisterDotProduct();
+                    break;
+                case "XANDESVSINTH":
+                    instructionSets.Add(InstructionSet.V);
+                    GetAndesExtension().RegisterSmallInteger();
+                    break;
+                case "XANDESVQMAC":
+                    instructionSets.Add(InstructionSet.V);
+                    GetAndesExtension().RegisterQuadMac();
+                    break;
                 case "ZBA": standardExtensions.Add(StandardInstructionSetExtensions.BA); break;
                 case "ZBB": standardExtensions.Add(StandardInstructionSetExtensions.BB); break;
                 case "ZBC": standardExtensions.Add(StandardInstructionSetExtensions.BC); break;
@@ -1646,6 +1714,13 @@ namespace Antmicro.Renode.Peripherals.CPU
                     throw new ConstructionException($"RV32E can only have M, A and C standard extensions");
                 }
             }
+
+            private Andes_AndeStarV5Extension GetAndesExtension()
+            {
+                return andesExtension ??= new Andes_AndeStarV5Extension(machine, parent);
+            }
+
+            private Andes_AndeStarV5Extension andesExtension;
 
             private readonly ISet<StandardInstructionSetExtensions> standardExtensions;
             private readonly ISet<InstructionSet> instructionSets;

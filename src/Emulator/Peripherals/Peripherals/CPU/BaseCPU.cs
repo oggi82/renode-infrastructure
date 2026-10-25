@@ -262,13 +262,19 @@ namespace Antmicro.Renode.Peripherals.CPU
             set
             {
                 this.Trace();
-                if(value == clocked)
-                {
-                    return;
-                }
-                clocked = value;
 
-                UpdateRequestedHaltedState();
+                // Write under `pauseLock`, which `Resume` holds while it checks `clocked`,
+                // so that `Resume` cannot start the CPU before `OnUnhalt` has run.
+                lock(pauseLock)
+                {
+                    if(value == clocked)
+                    {
+                        return;
+                    }
+                    clocked = value;
+
+                    UpdateRequestedHaltedState();
+                }
             }
         }
 
@@ -282,13 +288,19 @@ namespace Antmicro.Renode.Peripherals.CPU
             set
             {
                 this.Trace();
-                if(value == isHalted)
-                {
-                    return;
-                }
-                isHalted = value;
 
-                UpdateRequestedHaltedState();
+                // Write under `pauseLock`, which `Resume` holds while it checks `IsHalted`,
+                // so that `Resume` cannot start the CPU before `OnUnhalt` has run.
+                lock(pauseLock)
+                {
+                    if(value == isHalted)
+                    {
+                        return;
+                    }
+                    isHalted = value;
+
+                    UpdateRequestedHaltedState();
+                }
             }
         }
 
@@ -326,6 +338,8 @@ namespace Antmicro.Renode.Peripherals.CPU
         public IBusController Bus => machine.SystemBus;
 
         public Endianess Endianness { get; }
+
+        public CpuBitness Bitness => bitness;
 
         //The debug mode disables interrupt handling in the emulated CPU
         //Additionally, some instructions, suspending execution, until an interrupt arrives (e.g. HLT on x86 or WFI on ARM) are treated as NOP
@@ -390,6 +404,22 @@ namespace Antmicro.Renode.Peripherals.CPU
             EmulationManager.Instance.CurrentEmulation.SingleStepBlockingChanged += UpdateHaltedState;
 
             Clustered = new BaseCPU[] { this };
+        }
+
+        protected void ClearPauseWhileHalted()
+        {
+            lock(pauseLock)
+            {
+                if(isAborted || !isPausedRequested || !isHaltedRequested)
+                {
+                    return;
+                }
+
+                // Allow time to advance without leaving the halt or invoking OnResume.
+                // Keep isPaused set so releasing the halt performs the actual resume.
+                isPausedRequested = false;
+                UpdateHaltedState(ignoreExecutionMode: false, fromPausedState: true);
+            }
         }
 
         protected override bool UpdateHaltedState(bool ignoreExecutionMode = false, bool fromPausedState = false)
@@ -461,6 +491,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 }
                 else
                 {
+                    OnUnhalt();
                     if(!isPausedRequested)
                     {
                         Resume();
@@ -587,6 +618,10 @@ namespace Antmicro.Renode.Peripherals.CPU
         protected override void OnPause()
         {
             Pause(new HaltArguments(HaltReason.Pause, this), checkPauseGuard: true);
+        }
+
+        protected virtual void OnUnhalt()
+        {
         }
 
         protected virtual void RequestPause()

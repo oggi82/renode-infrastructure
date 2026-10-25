@@ -8,11 +8,12 @@ using System.Collections.Generic;
 using System.Linq;
 
 using Antmicro.Renode.Exceptions;
+using Antmicro.Renode.Peripherals.Sensor;
 using Antmicro.Renode.Utilities.RESD;
 
 namespace Antmicro.Renode.Peripherals.Analog
 {
-    public class NamedDiscreteValues : Dictionary<string, VoltageSample>, IRESDSampleSource<VoltageSample>
+    public class NamedDiscreteValues : Dictionary<string, VoltageSample>, IRESDSampleSource<VoltageSample>, IHasNamedValues
     {
         public NamedDiscreteValues(Dictionary<string, uint> namedMicroVoltValues)
         {
@@ -42,6 +43,8 @@ namespace Antmicro.Renode.Peripherals.Analog
             CurrentState = this.First().Key;
         }
 
+        public bool TrySetSample(VoltageSample voltage) => false;
+
         public void Reset()
         {
             // The inputs are intentionally not reset on machine reset.
@@ -62,6 +65,16 @@ namespace Antmicro.Renode.Peripherals.Analog
         }
 
         public VoltageSample Sample => this[CurrentState];
+
+        public bool ReadOnly => true;
+
+        public IDictionary<string, object> NamedValues => this.Select(kv => new KeyValuePair<string, object>(kv.Key, kv.Value)).ToDictionary();
+
+        public string ActiveNamedValue
+        {
+            get => CurrentState;
+            set => CurrentState = value;
+        }
 
         private string currentState;
     }

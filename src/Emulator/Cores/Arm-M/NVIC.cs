@@ -78,6 +78,18 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             return targetInterruptSecurityState[interruptNumber];
         }
 
+        /// <remarks>
+        /// NOTE: RFKXX is not respected here. `tlib_nvic_find_pending_irq()`
+        /// does not respect PRIMASK/BASEPRI/FAULTMASK.
+        /// </remarks>
+        public IEnumerable<int> GetPendingInterrupts()
+        {
+            lock(irqs)
+            {
+                return pendingIRQs.ToArray();
+            }
+        }
+
         public int? FindPendingInterrupt()
         {
             lock(irqs)
@@ -108,7 +120,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     }
                     else
                     {
-                        this.NoisyLog("IRQ {0} preempts {1}.", ExceptionToString(result.Value), ExceptionToString(activeTop));
+                        this.NoisyLog($"IRQ {ExceptionToString(result.Value)} preempts {ExceptionToString(activeTop)}.");
                     }
                 }
 
@@ -145,7 +157,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         public void OnGPIO(int number, bool value)
         {
             number += 16; // because this is HW interrupt
-            this.NoisyLog("External IRQ {0}: {1}", number, value);
+            this.NoisyLog($"External IRQ {number}: {value}");
             int? pendingInterrupt = null;
             lock(irqs)
             {
@@ -180,7 +192,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         {
             lock(irqs)
             {
-                this.NoisyLog("Internal IRQ {0}.", ExceptionToString(number));
+                this.NoisyLog($"Internal IRQ {ExceptionToString(number)}.");
                 SetPending(number);
                 FindPendingInterrupt();
             }
@@ -190,7 +202,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         {
             lock(irqs)
             {
-                this.NoisyLog("Synchronous fault {0}.", ExceptionToString(number));
+                this.NoisyLog($"Synchronous fault {ExceptionToString(number)}.");
 
                 if(!ShouldEscalateToHardFault(number, synchronous: true))
                 {
@@ -204,12 +216,14 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 {
                     // Armv8-M ARM rule RXHMT and pseudocode operation CreateException:
                     // instruction-time Lockup updates neither pending/active state nor HFSR.FORCED.
-                    this.DebugLog("Synchronous fault {0} cannot escalate to {1}, entering Lockup.",
-                        ExceptionToString(number), ExceptionToString(hardFault));
+                    this.DebugLog(
+                        $"Synchronous fault {ExceptionToString(number)} cannot escalate to " +
+                        $"{ExceptionToString(hardFault)}, entering Lockup."
+                    );
                     return SynchronousFaultResult.Lockup;
                 }
 
-                this.DebugLog("Escalating IRQ {0} to HardFault.", ExceptionToString(number));
+                this.DebugLog($"Escalating IRQ {ExceptionToString(number)} to HardFault.");
                 hardFaultForced = true;
                 SetPendingWithoutEscalation(hardFault);
                 FindPendingInterrupt();
@@ -225,8 +239,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 // We acknowledged the original exception before stacking,
                 // so ignore the top active entry while reproducing the
                 // CreateException() decision at the point of the stack fault.
-                this.NoisyLog("Stacking fault {0} while entering {1}.",
-                    ExceptionToString(number), ExceptionToString(originalException));
+                this.NoisyLog($"Stacking fault {ExceptionToString(number)} while entering {ExceptionToString(originalException)}.");
 
                 var derivedException = number;
                 var escalated = ShouldEscalateStackingFault(number, originalException);
@@ -237,8 +250,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     {
                         // Rules RVKTX and RGJJG: the fault has updated its syndrome,
                         // but creates no pending exception and does not set FORCED.
-                        this.DebugLog("Stacking fault {0} cannot escalate to {1}, entering Lockup.",
-                            ExceptionToString(number), ExceptionToString(derivedException));
+                        this.DebugLog(
+                            $"Stacking fault {ExceptionToString(number)} cannot escalate to " +
+                            $"{ExceptionToString(derivedException)}, entering Lockup."
+                        );
                         return SynchronousFaultResult.Lockup;
                     }
                 }
@@ -288,8 +303,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 var hardFault = GetHardFaultForTargetSecurity(secure);
                 if(!CanSynchronousExceptionBecomeActive(hardFault))
                 {
-                    this.DebugLog("Vector-table HardFault {0} cannot become active, entering Lockup.",
-                        ExceptionToString(hardFault));
+                    this.DebugLog($"Vector-table HardFault {ExceptionToString(hardFault)} cannot become active, entering Lockup.");
                     return SynchronousFaultResult.Lockup;
                 }
 
@@ -483,7 +497,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     irqs[result] |= IRQState.Active;
                     irqs[result] &= ~IRQState.Pending;
                     pendingIRQs.Remove(result);
-                    this.NoisyLog("Acknowledged IRQ {0}.", ExceptionToString(result));
+                    this.NoisyLog($"Acknowledged IRQ {ExceptionToString(result)}.");
                     activeIRQs.Push(result);
                 }
                 // at this point we can surely deactivate interrupt, because the best was chosen
@@ -559,7 +573,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 var key = value >> 16;
                 if(key != VectKey)
                 {
-                    this.DebugLog("Wrong key while accessing Application Interrupt and Reset Control register 0x{0:X}.", key);
+                    this.DebugLog($"Wrong key while accessing Application Interrupt and Reset Control register 0x{key:X}.");
                     break;
                 }
                 // Key is OK, allow access to go through
@@ -587,8 +601,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     SetSystemHandlerPriority(SystemException.SecureFault, (byte)(value >> 24), isSecure);
                     FindPendingInterrupt();
                 }
-                this.DebugLog("Priority of IRQs 4, 5, 6, 7 set to 0x{0:X}, 0x{1:X}, 0x{2:X}, 0x{3:X} respectively.",
-                    (byte)value, (byte)(value >> 8), (byte)(value >> 16), (byte)(value >> 24));
+                this.DebugLog(
+                    $"Priority of IRQs 4, 5, 6, 7 set to 0x{(byte)value:X}, 0x{(byte)(value >> 8):X}, " +
+                    $"0x{(byte)(value >> 16):X}, 0x{(byte)(value >> 24):X} respectively."
+                );
                 break;
             case Registers.SystemHandlerPriority2:
                 lock(irqs)
@@ -596,7 +612,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     SetSystemHandlerPriority(SystemException.SuperVisorCall, (byte)(value >> 24), isSecure);
                     FindPendingInterrupt();
                 }
-                this.DebugLog("Priority of IRQ 11 set to 0x{0:X}.", (byte)(value >> 24));
+                this.DebugLog($"Priority of IRQ 11 set to 0x{(byte)(value >> 24):X}.");
                 break;
             case Registers.SystemHandlerPriority3:
                 lock(irqs)
@@ -605,7 +621,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     SetSystemHandlerPriority(SystemException.SysTick, (byte)(value >> 24), isSecure);
                     FindPendingInterrupt();
                 }
-                this.DebugLog("Priority of IRQs 14, 15 set to 0x{0:X}, 0x{1:X} respectively.", (byte)(value >> 16), (byte)(value >> 24));
+                this.DebugLog($"Priority of IRQs 14, 15 set to 0x{(byte)(value >> 16):X}, 0x{(byte)(value >> 24):X} respectively.");
                 break;
             case Registers.CoprocessorAccessControl:
                 // for ARM v8 and CP10 values:
@@ -993,6 +1009,8 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         /// </summary>
         public bool FilterCcrDiv0Write { get; set; } = false;
 
+        public bool SysResetReq { get; set; } = false;
+
         [DefaultInterruptAttribute]
         public GPIO IRQ { get; private set; }
 
@@ -1023,9 +1041,36 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             return (int)(offset + (externalInterrupt ? 16 : 0));
         }
 
+        private static bool IsAnException(int interrupt)
+        {
+            return Enum.IsDefined(typeof(SystemException), interrupt);
+        }
+
+        private static bool IsSynchronousException(int interrupt)
+        {
+            if(IsAnException(interrupt))
+            {
+                var exception = (SystemException)interrupt;
+                switch(exception)
+                {
+                // These are the asynchronous system exceptions
+                // Taken from https://support.arm.com/documentation/107706/0100/Exceptions-and-interrupts-overview/Classification-of-synchronous-and-asynchronous-exceptions
+                case SystemException.NMI:
+                case SystemException.SysTick:
+                case SystemException.SysTick_S:
+                case SystemException.PendSV:
+                case SystemException.PendSV_S:
+                    return false;
+                default:
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static string ExceptionToString(int exception)
         {
-            if(Enum.IsDefined(typeof(SystemException), exception))
+            if(IsAnException(exception))
             {
                 return ((SystemException)exception).ToString();
             }
@@ -1048,7 +1093,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                         {
                             return;
                         }
-                        this.NoisyLog("Systick_{0} interrupt {1}", isNextAccessSecure ? "S" : "NS", newValue ? "enabled" : "disabled");
+                        this.NoisyLog($"Systick_{(isNextAccessSecure ? "S" : "NS")} interrupt {(newValue ? "enabled" : "disabled")}");
                         systick.Get(isNextAccessSecure).TickInterruptEnabled = newValue;
                     }, name: "TICKINT")
                 // If no external clock is provided, this bit reads as 1 and ignores writes.
@@ -1214,6 +1259,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                             return;
                         }
                         /* Handle the reset immediately if we don't expect some action from e.g. SystemC side */
+                        SysResetReq = true;
                         if(PauseInsteadOfReset)
                         {
                             machine.Pause();
@@ -1686,9 +1732,23 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     name: "FORCED")
                 .WithTaggedFlag("DEBUGEVT", 31);
 
+            // Cache is not simulated so the following registers are unused,
+            // but registered due to performance reasons.
+            foreach(var register in new[]
+            {
+                Registers.ICacheInvalidateAllToPoUaIgnored, Registers.ICacheInvalidateByMVAToPoUaAddress,
+                Registers.DCacheInvalidateByMVAToPoCAddress, Registers.DCacheInvalidateBySetWay,
+                Registers.DCacheCleanByMVAToPoUAddress, Registers.DCacheCleanByMVAToPoCAddress, Registers.DCacheCleanBySetWay,
+                Registers.DCacheCleanAndInvalidateByMVAToPoCAddress, Registers.DCacheCleanAndInvalidateBySetWay,
+                Registers.BranchPredictorInvalidateAllIgnored,
+            })
+            {
+                register.Define(RegisterCollection).WithIgnoredBits(0, 32);
+            }
+
             Registers.CacheSizeSelection.Define(RegisterCollection)
-                .WithTaggedFlag("InD (Instruction or Data Selection)", 0)
-                .WithTag("Level", 1, 3)
+                .WithTaggedFlag("InD (Instruction or Data Selection)", 0, silent: true)
+                .WithTag("Level", 1, 3, silent: true)
                 .WithReservedBits(4, 28);
 
             Registers.CacheSizeID.Define(RegisterCollection)
@@ -1836,7 +1896,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     ExceptionToString(number), value, priorityMask);
             }
             priorities[number] = normalizedValue;
-            this.DebugLog("Priority 0x{0:X} set for interrupt {1}.", normalizedValue, ExceptionToString(number));
+            this.DebugLog($"Priority 0x{normalizedValue:X} set for interrupt {ExceptionToString(number)}.");
         }
 
         private void HandlePriorityWrite(long offset, bool externalInterrupt, uint value, bool isSecure)
@@ -1860,7 +1920,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
                     priorities[i] = (byte)(value & priorityMask);
 
-                    this.DebugLog("Priority 0x{0:X} set for interrupt {1}.", priorities[i], i);
+                    this.DebugLog($"Priority 0x{priorities[i]:X} set for interrupt {i}.");
                     value >>= 8;
                 }
                 FindPendingInterrupt();
@@ -1928,7 +1988,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         private void HandleMPUWriteV7(long offset, uint value)
         {
-            this.Log(LogLevel.Debug, "MPU: Trying to write to {0} (value: 0x{1:X08})", Enum.GetName(typeof(RegistersV7), offset), value);
+            this.Log(LogLevel.Debug, $"MPU: Trying to write to {Enum.GetName(typeof(RegistersV7), offset)} (value: 0x{value:X08})");
             switch((RegistersV7)offset)
             {
             case RegistersV7.Type:
@@ -1937,7 +1997,11 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             case RegistersV7.Control:
                 if((mpuControlRegister & 0x1) != (value & 0x1))
                 {
-                    this.cpu.MPUEnabled = (value & 0x1) != 0x0;
+                    cpu.MPUEnabled = (value & 0x1) != 0x0;
+                }
+                if((mpuControlRegister & 0x4) != (value & 0x4))
+                {
+                    cpu.MPUPrivdefena = (value & 0x4) != 0x0;
                 }
                 mpuControlRegister = value;
                 break;
@@ -1961,11 +2025,11 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         private void HandleMPUWriteV8(long offset, uint value, bool isSecure)
         {
-            this.Log(LogLevel.Debug, "MPU: Trying to write to {0} (value: 0x{1:X08})", Enum.GetName(typeof(RegistersV8), offset), value);
+            this.Log(LogLevel.Debug, $"MPU: Trying to write to {Enum.GetName(typeof(RegistersV8), offset)} (value: 0x{value:X08})");
 
             if(cpu.NumberOfMPURegions == 0)
             {
-                this.Log(LogLevel.Error, $"CPU abort [PC={cpu.PC:x}]. Attempted a write to an MPU register, but the CPU doesn't support MPU. Set 'numberOfMPURegions' in CPU configuration to enable it.");
+                this.Log(LogLevel.Error, $"CPU abort [PC={cpu.PC}]. Attempted a write to an MPU register, but the CPU doesn't support MPU. Set 'numberOfMPURegions' in CPU configuration to enable it.");
                 throw new CpuAbortException();
             }
             switch((RegistersV8)offset)
@@ -2050,7 +2114,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         {
             if(cpu.NumberOfMPURegions == 0)
             {
-                this.Log(LogLevel.Debug, $"Attempted a read from an MPU register, but the CPU doesn't support MPU. Set 'numberOfMPURegions' in CPU configuration to enable it.");
+                this.Log(LogLevel.Debug, "Attempted a read from an MPU register, but the CPU doesn't support MPU. Set 'numberOfMPURegions' in CPU configuration to enable it.");
                 return 0;
             }
             uint value;
@@ -2099,7 +2163,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 value = 0x0;
                 break;
             }
-            this.Log(LogLevel.Debug, "MPU: Trying to read {0} (value: 0x{1:X08})", Enum.GetName(typeof(RegistersV8), offset), value);
+            this.Log(LogLevel.Debug, $"MPU: Trying to read {Enum.GetName(typeof(RegistersV8), offset)} (value: 0x{value:X08})");
             return value;
         }
 
@@ -2198,12 +2262,12 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
                             if(enable)
                             {
-                                this.NoisyLog("Enabled IRQ {0}.", ExceptionToString(i));
+                                this.NoisyLog($"Enabled IRQ {ExceptionToString(i)}.");
                                 irqs[i] |= IRQState.Enabled;
                             }
                             else
                             {
-                                this.NoisyLog("Disabled IRQ {0}.", ExceptionToString(i));
+                                this.NoisyLog($"Disabled IRQ {ExceptionToString(i)}.");
                                 irqs[i] &= ~IRQState.Enabled;
                             }
                         }
@@ -2245,13 +2309,19 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         private void SetPending(int i, bool synchronous = false)
         {
-            this.DebugLog("Set pending IRQ {0}.", ExceptionToString(i));
+            this.DebugLog($"Set pending IRQ {ExceptionToString(i)}.");
             i = EscalateToHardFault(i, synchronous);
             SetPendingWithoutEscalation(i);
         }
 
         private void SetPendingWithoutEscalation(int i)
         {
+            if(IsSynchronousException(i) && (irqs[i] & IRQState.Active) != 0)
+            {
+                this.ErrorLog($"Ignoring request to set {ExceptionToString(i)} pending.");
+                return;
+            }
+
             var before = irqs[i];
             irqs[i] |= IRQState.Pending;
             pendingIRQs.Add(i);
@@ -2280,7 +2350,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 return interruptNo; /* Interrupt is enabled or is always enabled (not in dictionary), don't escalate to HardFault */
             }
 
-            this.DebugLog("Escalating IRQ {0} to HardFault.", ExceptionToString(interruptNo));
+            this.DebugLog($"Escalating IRQ {ExceptionToString(interruptNo)} to HardFault.");
             // Rule RDQRR: escalation records HFSR.FORCED while retaining the
             // original fault's return-address behavior.
             hardFaultForced = true;
@@ -2404,17 +2474,17 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             activeIRQs.Pop();
             if((currentIRQ & IRQState.Running) > 0)
             {
-                this.NoisyLog("Completed IRQ {0} active -> pending.", ExceptionToString(number));
+                this.NoisyLog($"Completed IRQ {ExceptionToString(number)} active -> pending.");
                 irqs[number] |= IRQState.Pending;
                 pendingIRQs.Add(number);
             }
             else if((currentIRQ & IRQState.Pending) != 0)
             {
-                this.NoisyLog("Completed IRQ {0} active -> pending.", number);
+                this.NoisyLog($"Completed IRQ {number} active -> pending.");
             }
             else
             {
-                this.NoisyLog("Completed IRQ {0} active -> inactive.", ExceptionToString(number));
+                this.NoisyLog($"Completed IRQ {ExceptionToString(number)} active -> inactive.");
             }
         }
 
@@ -2424,13 +2494,13 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             {
                 if((irqs[i] & IRQState.Running) == 0)
                 {
-                    this.DebugLog("Cleared pending IRQ {0}.", ExceptionToString(i));
+                    this.DebugLog($"Cleared pending IRQ {ExceptionToString(i)}.");
                     irqs[i] &= ~IRQState.Pending;
                     pendingIRQs.Remove(i);
                 }
                 else
                 {
-                    this.DebugLog("Not clearing pending IRQ {0} as it is currently running.", ExceptionToString(i));
+                    this.DebugLog($"Not clearing pending IRQ {ExceptionToString(i)} as it is currently running.");
                 }
             }
         }
@@ -2478,7 +2548,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 for(var i = 0; i < 32; i++)
                 {
                     var pos = 16 + offset * 8 + i;
-                    this.NoisyLog("IRQ {0} configured as {1}", ExceptionToString(pos), (value & mask) > 0 ? "Non-secure" : "Secure");
+                    this.NoisyLog($"IRQ {ExceptionToString(pos)} configured as {((value & mask) > 0 ? "Non-secure" : "Secure")}");
                     targetInterruptSecurityState[pos] = (value & mask) > 0 ? InterruptTargetSecurityState.NonSecure : InterruptTargetSecurityState.Secure;
                     mask <<= 1;
                 }
@@ -2926,10 +2996,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     systickEnabled = value;
                     if(value && Reload == 0)
                     {
-                        parent.DebugLog("Systick_{0} enabled but it won't be started as long as the reload value is zero", IsSecure ? "S" : "NS");
+                        parent.DebugLog($"Systick_{(IsSecure ? "S" : "NS")} enabled but it won't be started as long as the reload value is zero");
                         return;
                     }
-                    parent.NoisyLog("Systick_{0} {1}", IsSecure ? "S" : "NS", value ? "enabled" : "disabled");
+                    parent.NoisyLog($"Systick_{(IsSecure ? "S" : "NS")} {(value ? "enabled" : "disabled")}");
                     systick.Enabled = value;
                 }
             }
@@ -2948,7 +3018,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     {
                         // We explicitly enable underlying SysTick counter only in the case it was blocked by RELOAD=0.
                         // We ignore other cases, as we don't want to accidentally enable counter in DEEPSLEEP just by writing to this register.
-                        parent.DebugLog("Resuming Systick_{0} counter due to reload value change from 0x0 to 0x{1:X}", IsSecure ? "_S" : "_NS", value);
+                        parent.DebugLog($"Resuming Systick_{(IsSecure ? "S" : "NS")} counter due to reload value change from 0x0 to 0x{value:X}");
                         systick.Value = value;
                         systick.Enabled = true;
                     }

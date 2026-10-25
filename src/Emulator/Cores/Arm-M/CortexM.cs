@@ -72,7 +72,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 }
             }
 
-            this.nvic = nvic;
+            NVIC = nvic;
             try
             {
                 nvic.AttachCPU(this);
@@ -239,10 +239,10 @@ namespace Antmicro.Renode.Peripherals.CPU
                 var mProfileFeature = new GDBFeatureDescriptor("org.gnu.gdb.arm.m-profile");
                 for(var index = 0u; index <= 12; index++)
                 {
-                    mProfileFeature.Registers.Add(new GDBRegisterDescriptor(index, 32, $"r{index}", "uint32", "general"));
+                    mProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.R0 + index, 32, $"r{index}", "uint32", "general"));
                 }
                 mProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.SP, 32, "sp", "data_ptr", "general"));
-                mProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.LR, 32, "lr", "uint32", "general"));
+                mProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.LR, 32, "lr", "code_ptr", "general"));
                 mProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.PC, 32, "pc", "code_ptr", "general"));
                 mProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.CPSR, 32, "xpsr", "uint32", "general"));    // cpsr is aliased to xpsr in tlibs
                 features.Add(mProfileFeature);
@@ -256,7 +256,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 mSystemFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.Control, 32, "control", "uint32", "general"));
                 features.Add(mSystemFeature);
 
-                bool hasMProfileVectorExtensions = GetArmFeature(ArmFeatures.ARM_FEATURE_MVE);
+                var hasMProfileVectorExtensions = GetArmFeature(ArmFeatures.ARM_FEATURE_MVE);
                 if(hasMProfileVectorExtensions)
                 {
                     var mveProfileFeature = new GDBFeatureDescriptor("org.gnu.gdb.arm.m-profile-mve");
@@ -274,37 +274,39 @@ namespace Antmicro.Renode.Peripherals.CPU
                     mveProfileFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.VPR, 32, "vpr", "vpr_reg", "vector"));
                     features.Add(mveProfileFeature);
                 }
-                var mSecextFeature = new GDBFeatureDescriptor("org.gnu.gdb.arm.secext");
-                mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.MSPS, 32, "msp_s", "uint32", "general"));
-                mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.PSPS, 32, "psp_s", "uint32", "general"));
-                mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.MSPNS, 32, "msp_ns", "uint32", "general"));
-                mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.PSPNS, 32, "psp_ns", "uint32", "general"));
-                features.Add(mSecextFeature);
+
+                if(TrustZoneEnabled)
+                {
+                    var mSecextFeature = new GDBFeatureDescriptor("org.gnu.gdb.arm.secext");
+                    mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.MSPS, 32, "msp_s", "uint32", "general"));
+                    mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.PSPS, 32, "psp_s", "uint32", "general"));
+                    mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.MSPNS, 32, "msp_ns", "uint32", "general"));
+                    mSecextFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.PSPNS, 32, "psp_ns", "uint32", "general"));
+                    features.Add(mSecextFeature);
+                }
 
                 // +++++ Important
                 // tlibs implement VFP using DOUBLE PRECISION FP (64 bit) registers.
                 // Each D (double) register holds two F (fp) registers! (arm/cpu.h)
                 // To keep consistency with tlibs, the code below uses D registers.
 
-                bool has32RegisterVfp = (GetArmFeature(ArmFeatures.ARM_FEATURE_VFP3)
+                var has32RegisterVfp = (GetArmFeature(ArmFeatures.ARM_FEATURE_VFP3)
                         || GetArmFeature(ArmFeatures.ARM_FEATURE_NEON)
                         || GetArmFeature(ArmFeatures.ARM_FEATURE_VFP4));
 
-                bool has16RegisterVfp = ((GetArmFeature(ArmFeatures.ARM_FEATURE_VFP_FP16)
+                var has16RegisterVfp = ((GetArmFeature(ArmFeatures.ARM_FEATURE_VFP_FP16)
                         || GetArmFeature(ArmFeatures.ARM_FEATURE_VFP))
                         && !has32RegisterVfp);
 
                 if(has32RegisterVfp || has16RegisterVfp)
                 {
                     var mVfpFeature = new GDBFeatureDescriptor("org.gnu.gdb.arm.vfp");
-                    const int vfpRegisterOffset = 42;
-                    int vfpRegisterEnd = has32RegisterVfp ? 31 : 15;
+                    var vfpRegisterEnd = has32RegisterVfp ? 31 : 15;
                     for(var reg = 0u; reg <= vfpRegisterEnd; reg++)
                     {
-                        mVfpFeature.Registers.Add(new GDBRegisterDescriptor(reg + vfpRegisterOffset, 64, $"d{reg}", "ieee_double", "float"));
+                        mVfpFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.D0 + reg, 64, $"d{reg}", "ieee_double", "float"));
                     }
-                    // The fpscr is always reg# = 74
-                    mVfpFeature.Registers.Add(new GDBRegisterDescriptor(74, 32, "fpscr", "int", "float"));
+                    mVfpFeature.Registers.Add(new GDBRegisterDescriptor((uint)CortexMRegisters.FPSCR, 32, "fpscr", "int", "float"));
                     features.Add(mVfpFeature);
                 }
 
@@ -453,6 +455,19 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             get => GetTrustZoneRelatedRegister(nameof(PmsaV8Mair1_NS), () => tlibGetPmsav8Mair(1, 0));
             set => SetTrustZoneRelatedRegister(nameof(PmsaV8Mair1_NS), val => tlibSetPmsav8Mair(1, val, 0), value);
+        }
+
+        public bool MPUPrivdefena
+        {
+            get
+            {
+                return tlibIsPrivdefenaEnabled() != 0;
+            }
+
+            set
+            {
+                tlibSetPrivdefena(value ? 1u : 0u);
+            }
         }
 
         public bool MPUEnabled
@@ -701,6 +716,8 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public bool TrustZoneEnabled { get; }
 
+        public NVIC NVIC { get; }
+
         public UInt32 FaultStatus
         {
             get
@@ -734,14 +751,6 @@ namespace Antmicro.Renode.Peripherals.CPU
             get
             {
                 return tlibGetMemoryFaultAddress(ShouldAccessBeSecure());
-            }
-        }
-
-        public UInt32 BusFaultAddress
-        {
-            get
-            {
-                return tlibGetBusFaultAddress();
             }
         }
 
@@ -907,11 +916,6 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public const uint IDAU_SAURegionAddressMask = ~(IDAU_SAURegionMinSize - 1u);
 
-        protected override void HandleBusAccessError(ulong address, SysbusAccessWidth width, BusAccess.Operation operation, BusAccessError error)
-        {
-            tlibRaisePreciseBusFault(checked((uint)address));
-        }
-
         protected override UInt32 BeforePCWrite(UInt32 value)
         {
             if(value % 2 == 0)
@@ -966,6 +970,11 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 if(!state)
                 {
+                    // Clear the reset pause, keeping CPUWAIT's halt until the synchronized release.
+                    if(!machine.IsPaused && EmulationState == EmulationCPUState.InReset)
+                    {
+                        ClearPauseWhileHalted();
+                    }
                     var now = new TimeStamp(machine.LocalTimeSource.ElapsedVirtualTime, machine.LocalTimeSource.Domain);
                     releaseFromResetCancellationToken = machine.LocalTimeSource.ExecuteInSyncedState(releaseFromReset, now);
                     releaseFromResetPending = true;
@@ -976,7 +985,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private int FindPendingIRQ()
         {
-            return nvic?.FindPendingInterrupt() ?? 0;
+            return NVIC?.FindPendingInterrupt() ?? 0;
         }
 
         [Export]
@@ -1000,13 +1009,13 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private uint InterruptTargetsSecure(int interruptNumber)
         {
-            return nvic.GetTargetInterruptSecurityState(interruptNumber) == NVIC.InterruptTargetSecurityState.Secure ? 1u : 0u;
+            return NVIC.GetTargetInterruptSecurityState(interruptNumber) == NVIC.InterruptTargetSecurityState.Secure ? 1u : 0u;
         }
 
         [Export]
         private int PendingMaskedIRQ()
         {
-            return nvic.MaskedInterruptPresent ? 1 : 0;
+            return NVIC.MaskedInterruptPresent ? 1 : 0;
         }
 
         [Export]
@@ -1014,24 +1023,24 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             if(secure > 0)
             {
-                nvic.BASEPRI_S = (byte)value;
+                NVIC.BASEPRI_S = (byte)value;
             }
             else
             {
-                nvic.BASEPRI_NS = (byte)value;
+                NVIC.BASEPRI_NS = (byte)value;
             }
         }
 
         [Export]
         private int CompleteIRQ(int number)
         {
-            return nvic.CompleteIRQ(number) ? 1 : 0;
+            return NVIC.CompleteIRQ(number) ? 1 : 0;
         }
 
         [Export]
         private int AcknowledgeIRQ()
         {
-            return nvic?.AcknowledgeIRQ() ?? 0;
+            return NVIC?.AcknowledgeIRQ() ?? 0;
         }
 
         private uint ShouldAccessBeSecure()
@@ -1120,7 +1129,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             // Armv8-M ARM rule RBHVG and pseudocode operation TakeReset:
             // a BusFault reading the initial MSP or reset vector enters
             // Lockup with HardFault active and HFSR.VECTTBL set.
-            nvic.EnterResetLockup(TrustZoneEnabled);
+            NVIC.EnterResetLockup(TrustZoneEnabled);
             tlibEnterResetLockup();
         }
 
@@ -1142,7 +1151,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private uint IsSTIRAddress(uint address)
         {
-            return machine.SystemBus.GetRegistrationPoints(nvic)
+            return machine.SystemBus.GetRegistrationPoints(NVIC)
                 .Where(p => address == p.Range.StartAddress + NVIC.STIROffset)
                 .Any() ? 1u : 0u;
         }
@@ -1150,43 +1159,43 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private void SetPendingIRQ(int number)
         {
-            nvic.SetPendingIRQ(number);
+            NVIC.SetPendingIRQ(number);
         }
 
         [Export]
         private int SetPendingSynchronousFault(int number)
         {
-            return (int)nvic.SetPendingSynchronousFault(number);
+            return (int)NVIC.SetPendingSynchronousFault(number);
         }
 
         [Export]
         private int SetPendingStackingFault(int number, int originalException)
         {
-            return (int)nvic.SetPendingStackingFault(number, originalException);
+            return (int)NVIC.SetPendingStackingFault(number, originalException);
         }
 
         [Export]
         private int SetPendingVectorFault(int secure, int originalException, int ignoreFaults)
         {
-            return (int)nvic.SetPendingVectorFault(secure != 0, originalException, ignoreFaults != 0);
+            return (int)NVIC.SetPendingVectorFault(secure != 0, originalException, ignoreFaults != 0);
         }
 
         [Export]
         private uint GetFpccrReadyBits(int originalException, int secure)
         {
-            return nvic.GetFpccrReadyBits(originalException, secure != 0);
+            return NVIC.GetFpccrReadyBits(originalException, secure != 0);
         }
 
         [Export]
         private int SetPendingLazyFpFault(int number, uint fpccr)
         {
-            return (int)nvic.SetPendingLazyFpFault(number, fpccr);
+            return (int)NVIC.SetPendingLazyFpFault(number, fpccr);
         }
 
         [Export]
         private void OnLockupStateChange(int value)
         {
-            nvic.SetLockupState(value != 0);
+            NVIC.SetLockupState(value != 0);
         }
 
         private void SetTrustZoneRelatedRegister(string registerName, Action<uint> setter, uint value)
@@ -1326,12 +1335,6 @@ namespace Antmicro.Renode.Peripherals.CPU
         private readonly Func<uint, uint> tlibGetMemoryFaultAddress;
 
         [Import]
-        private readonly Func<uint> tlibGetBusFaultAddress;
-
-        [Import]
-        private readonly Action<uint> tlibRaisePreciseBusFault;
-
-        [Import]
         private readonly Action tlibEnterResetLockup;
 
         [Import]
@@ -1348,6 +1351,12 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action<int> tlibEnableMpu;
+
+        [Import]
+        private readonly Action<uint> tlibSetPrivdefena;
+
+        [Import]
+        private readonly Func<uint> tlibIsPrivdefenaEnabled;
 
         [Import]
         private readonly Func<int> tlibIsMpuEnabled;
@@ -1413,8 +1422,6 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Import]
         private readonly Func<uint, uint, uint> tlibGetPmsav8Mair;
 #pragma warning restore 649
-
-        private readonly NVIC nvic;
 
         public class ContextState : IContextState
         {

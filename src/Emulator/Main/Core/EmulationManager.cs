@@ -163,6 +163,7 @@ namespace Antmicro.Renode.Core
                 CurrentEmulation = emulation;
                 CurrentEmulation.BlobManager.Load(stream, fstream.Name);
                 ObjectCreator.Instance.GetSurrogate<Monitor>().MonitorContext = monitorContext;
+                monitorContext.UpdateTokens();
                 Logger.Log(LogLevel.Info, $"Monitor symbols loaded:\n\tMacros: {monitorContext.Macros.Keys.Stringify()}\n\tAliasses: {monitorContext.Aliases.Keys.Stringify()}\n\tVariables: {monitorContext.Variables.Keys.Stringify()}");
 
                 if(metadataStringFromFile != MetadataString)
@@ -244,7 +245,7 @@ namespace Antmicro.Renode.Core
                             }
                             else if(e is NonSerializableTypeException && e.Data.Contains("nonSerializableObject") && e.Data.Contains("parentsObjects"))
                             {
-                                if(TryFindPath(e.Data["nonSerializableObject"], (Dictionary<object, IEnumerable<object>>)e.Data["parentsObjects"], typeof(Emulation), out List<object> parentsPath))
+                                if(TryFindPath(e.Data["nonSerializableObject"], (Dictionary<object, IEnumerable<object>>)e.Data["parentsObjects"], typeof(Emulation), out var parentsPath))
                                 {
                                     var pathText = new StringBuilder();
 

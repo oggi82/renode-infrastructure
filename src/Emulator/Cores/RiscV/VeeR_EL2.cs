@@ -39,7 +39,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             InstallCustomInstruction(pattern: WfiOpcodePattern,
                     handler: opcode => this.DebugLog("wfi instruction hit, it's a nop on this platform"));
 
-            AddHookAtInterruptBegin(UpdateSecondaryCauseRegister);
+            AddHookAtInterruptBegin(UpdateInterruptRegisters);
 
             AddHookAtWfiStateChange(enteredWfi =>
             {
@@ -79,6 +79,8 @@ namespace Antmicro.Renode.Peripherals.CPU
             }
             PIC = pic;
 
+            TlibSetFastInterruptRedirect(PIC.FastInterruptRedirectEnabled);
+
             PIC.MaxPriorityIRQ.AddStateChangedHook(state =>
             {
                 // We check for PIC.IRQ.IsSet to prevent OnGPIO from being called twice
@@ -109,17 +111,36 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public VeeR_EL2_PIC PIC { get; protected set; }
 
+        protected override void PicFastInterruptCaptureInner()
+        {
+            if(PIC == null)
+            {
+                this.ErrorLog("Attempted to perform {0}, but PIC is not registerd", nameof(PicFastInterruptCapture));
+                return;
+            }
+            if(!PIC.FastInterruptRedirectEnabled)
+            {
+                this.ErrorLog("Attempted to perform {0}, but PIC is registered without fast interrupt redirect option", nameof(PicFastInterruptCapture));
+                return;
+            }
+            PIC.CaptureHighestPrioritySourceAndItsLevel();
+        }
+
         /// <remarks>
         /// Called on interrupt start to make sure that normal RISC-V exceptions triggered without
         /// the extra info do not end up with an invalid mscause value
         /// </remarks>
-        protected virtual void UpdateSecondaryCauseRegister(ulong exceptionType)
+        protected virtual void UpdateInterruptRegisters(ulong exceptionType)
         {
             mscauseValue = pendingSecondaryCause;
             switch(exceptionType)
             {
-            case (ulong)ExceptionCodes.InstructionAccessFault:
+            // RISC-V Privileged Architecture spec states 'On a breakpoint exception raised by an EBREAK or C.EBREAK instruction, mtval is written with either zero or the virtual address of the instruction.'.
+            // VeeR EL2 RTL sets the virtual address of the instruction.
             case (ulong)ExceptionCodes.Breakpoint:
+                MTVAL = PC;
+                break;
+            case (ulong)ExceptionCodes.InstructionAccessFault:
             case (ulong)ExceptionCodes.LoadAddressMisaligned:
             case (ulong)ExceptionCodes.LoadAccessFault:
             case (ulong)ExceptionCodes.StoreAddressMisaligned:
@@ -218,6 +239,9 @@ namespace Antmicro.Renode.Peripherals.CPU
         // 649:  Field '...' is never assigned to, and will always have its default value null
         [Import]
         private readonly Action TlibEnterWfi;
+
+        [Import(Name = "tlib_set_pic_fast_interrupt_redirect_mode")]
+        private readonly Action<bool> TlibSetFastInterruptRedirect;
 #pragma warning restore 649
 
         private const string WfiOpcodePattern = "00010000010100000000000001110011";

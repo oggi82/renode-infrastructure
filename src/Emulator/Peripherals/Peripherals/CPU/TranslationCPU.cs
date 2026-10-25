@@ -76,13 +76,18 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 currentMappings.Add(new SegmentMapping(segment));
                 mappedMemory.Add(segment.GetRange());
-                SetAccessMethod(segment.GetRange(), true);
+                SetAccessMethod(segment.GetRange(), asMemory: true, segment.MappedAccess);
             }
             this.NoisyLog("Registered memory at 0x{0:X}, size 0x{1:X}.", segment.StartingOffset, segment.Size);
         }
 
         public void RegisterAccessFlags(ulong startAddress, ulong size, bool isIoMemory = false)
         {
+            if(startAddress > bitness.GetMaxAddress() || checked(startAddress + size - 1) > bitness.GetMaxAddress())
+            {
+                var localName = machine.GetLocalName(this);
+                throw new RecoverableException($"{localName}: Could not register access flags for range at 0x{startAddress:X}, size 0x{size:X}: it does not fit into address space");
+            }
             TlibRegisterAccessFlagsForRange(startAddress, size, isIoMemory ? 1u : 0u);
         }
 
@@ -104,7 +109,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     disabledMemory.Add(range);
                 }
-                SetAccessMethod(range, asMemory: enabled);
+                SetAccessMethod(range, asMemory: enabled, MappedAccess.KeepPrevious);
             }
         }
 
@@ -114,7 +119,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 // when unmapping memory, two things have to be done
                 // first is to flag address range as no-memory (that is, I/O)
-                SetAccessMethod(range, asMemory: false);
+                SetAccessMethod(range, asMemory: false, MappedAccess.All);
 
                 // remove mappings that are not used anymore
                 currentMappings = currentMappings.
@@ -367,8 +372,11 @@ namespace Antmicro.Renode.Peripherals.CPU
                 return;
             }
             disposed = true;
+            if(GuestProfilerEnabled)
+            {
+                DisableProfiler();
+            }
             base.Dispose();
-            profiler?.Dispose();
             localAtomicState?.Dispose();
             pauseGuard.TrueDispose();
         }
@@ -577,11 +585,11 @@ namespace Antmicro.Renode.Peripherals.CPU
         public override void Reset()
         {
             base.Reset();
+            profilerAdapter?.OnCpuReset();
             isInterruptLoggingEnabled = false;
             pendingTranslationCacheClearing = false;
             TlibReset();
             ResetOpcodesCounters();
-            profiler?.Reset();
             localAtomicState?.Reset();
         }
 
@@ -787,6 +795,19 @@ namespace Antmicro.Renode.Peripherals.CPU
             return Clustered.GetEnumerator();
         }
 
+        public void HandleBusAccessError(ulong address, SysbusAccessWidth width, BusAccess.Operation operation, BusAccessError error)
+        {
+            var mode = operation switch
+            {
+                BusAccess.Operation.Read  => BusFaultAccessMode.Load,
+                BusAccess.Operation.Write => BusFaultAccessMode.Store,
+                _                         => throw new ArgumentException("Unhandled operation type"),
+            };
+
+            this.WarningLog("Raising a bus access fault because of {0} on {1} {2} from/to address 0x{3:X}", error, width, operation, address);
+            TlibRaiseBusFault(checked((uint)address), (int)mode);
+        }
+
         // This method is overriden only to add [Export] attribute
         [Export]
         public override uint CheckExternalPermissions(ulong address)
@@ -814,6 +835,14 @@ namespace Antmicro.Renode.Peripherals.CPU
         public LLVMAssembler Assembler => LLVMDisasContainer.Assembler;
 
         public LLVMDisassembler Disassembler => LLVMDisasContainer.Disassembler;
+
+        public UInt32 BusFaultAddress
+        {
+            get
+            {
+                return TlibGetBusFaultAddress();
+            }
+        }
 
         public uint PageSize
         {
@@ -1088,10 +1117,10 @@ namespace Antmicro.Renode.Peripherals.CPU
             this.Log((LogLevel)level, s);
         }
 
-        protected override void UpdateRequestedHaltedState()
+        protected override void OnUnhalt()
         {
-            base.UpdateRequestedHaltedState();
-            TlibInvalidateTranslationCache();
+            // Halted CPUs skip dirty-address updates, so the CPU thread clears its cache before it runs again.
+            pendingTranslationCacheClearing = true;
         }
 
         protected override void DisposeInner(bool silent = false)
@@ -1102,6 +1131,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             TlibDispose();
             RenodeFreeHostBlocks();
             binder.Dispose();
+            File.Delete(libraryFile);
             if(dirtyAddressesPtr != IntPtr.Zero)
             {
                 memoryManager.Free(dirtyAddressesPtr);
@@ -1382,11 +1412,6 @@ namespace Antmicro.Renode.Peripherals.CPU
             }
         }
 
-        protected virtual void HandleBusAccessError(ulong address, SysbusAccessWidth width, BusAccess.Operation operation, BusAccessError error)
-        {
-            this.WarningLog("This CPU does not support handling bus access errors, ignoring {0} on a {1} access of width {2} at 0x{3:X}.", error, operation, width, address);
-        }
-
         protected ulong ReadByteFromBus(ulong offset)
         {
             return ReadByteFromBus(offset, GetCPUStateForMemoryTransaction());
@@ -1507,332 +1532,11 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         protected readonly Action TlibCleanWfiProcState;
-#pragma warning restore 649
 
         [Export]
         private IntPtr Reallocate(IntPtr oldPointer, IntPtr newSize)
         {
             return memoryManager.Reallocate(oldPointer, newSize);
-        }
-
-        private void UpdateBlockBeginHookPresent()
-        {
-            TlibSetBlockBeginHookPresent((blockBeginInternalHook != null || blockBeginUserHook != null || IsSingleStepMode || hooks.IsAnyInactive) ? 1u : 0u);
-        }
-
-        private void ReactivateHooks() => hooks.Reactivate();
-
-        [Export]
-        private uint IsInDebugMode()
-        {
-            return InDebugMode ? 1u : 0u;
-        }
-
-        [Export]
-        private void LogDisassembly(ulong pc, uint size, uint flags)
-        {
-            if(LogFile == null)
-            {
-                return;
-            }
-            if(Disassembler == null)
-            {
-                return;
-            }
-
-            if(!TryTranslateAddress(pc, MpuAccess.InstructionFetch, out var phy))
-            {
-                this.Log(LogLevel.Warning, "Failed to translate address 0x{0:X} while trying to log instruction disassembly", pc);
-                return;
-            }
-            var symbol = Bus.FindSymbolAt(pc, this);
-            var tab = Bus.ReadBytes(phy, (int)size, true, context: this);
-            Disassembler.DisassembleBlock(pc, tab, flags, false, out var disas);
-
-            if(disas == null)
-            {
-                return;
-            }
-
-            using(var file = File.AppendText(LogFile))
-            {
-                file.WriteLine("-------------------------");
-                if(size > 0)
-                {
-                    file.Write("IN: {0} ", symbol ?? string.Empty);
-                    if(phy != pc)
-                    {
-                        file.WriteLine("(physical: 0x{0:x8}, virtual: 0x{1:x8})", phy, pc);
-                    }
-                    else
-                    {
-                        file.WriteLine("(address: 0x{0:x8})", phy);
-                    }
-                }
-                else
-                {
-                    // special case when disassembling magic addresses in Cortex-M
-                    file.WriteLine("Magic PC value detected: 0x{0:x8}", flags > 0 ? pc | 1 : pc);
-                }
-
-                file.WriteLine(string.IsNullOrWhiteSpace(disas) ? string.Format("Cannot disassemble from 0x{0:x8} to 0x{1:x8}", pc, pc + size) : disas);
-                file.WriteLine(string.Empty);
-            }
-        }
-
-        /// <summary>
-        /// See <see cref="CPUCore.MultiprocessingId" /> for explanation on how this property should be interpreted and used.
-        /// Here, we can propagate this value to translation library, e.g. so it can be reflected in CPU's registers
-        /// </summary>
-        [Export]
-        private uint GetMpIndex()
-        {
-            return MultiprocessingId;
-        }
-
-        private void TlibSetIrqWrapped(int number, bool state)
-        {
-            var decodedInterrupt = DecodeInterrupt(number);
-            if(!decodedIrqs.TryGetValue(decodedInterrupt, out var irqs))
-            {
-                irqs = new HashSet<int>();
-                decodedIrqs.Add(decodedInterrupt, irqs);
-            }
-            this.Log(LogLevel.Noisy, "Setting CPU IRQ #{0} to {1}", number, state);
-            if(state)
-            {
-                irqs.Add(number);
-                TlibSetIrq((int)decodedInterrupt, 1);
-            }
-            else
-            {
-                irqs.Remove(number);
-                if(irqs.Count == 0)
-                {
-                    TlibSetIrq((int)decodedInterrupt, 0);
-                }
-            }
-        }
-
-        private void DeactivateHooks(ulong address) => hooks.DeactivateHooks(address);
-
-        [Export]
-        private IntPtr Allocate(IntPtr size)
-        {
-            return memoryManager.Allocate(size);
-        }
-
-        private CpuThreadPauseGuard ObtainPauseGuardForWriting(ulong address, SysbusAccessWidth width, ulong value)
-        {
-            pauseGuard.InitializeForWriting(address, width, value);
-            return pauseGuard;
-        }
-
-        private void RebuildMemoryMappings()
-        {
-            checked
-            {
-                var hostBlocks = currentMappings.Where(x => x.Touched).Select(x => x.Segment)
-                    .Select(x => new HostMemoryBlock { Start = x.StartingOffset, Size = x.Size, HostPointer = x.Pointer })
-                    .OrderBy(x => x.HostPointer.ToInt64()).ToArray();
-                if(hostBlocks.Length > 0)
-                {
-                    var blockBuffer = memoryManager.Allocate(new IntPtr(Marshal.SizeOf(typeof(HostMemoryBlock)) * hostBlocks.Length));
-                    BlitArray(blockBuffer, hostBlocks.OrderBy(x => x.HostPointer.ToInt64()).Cast<dynamic>().ToArray());
-                    RenodeSetHostBlocks(blockBuffer, hostBlocks.Length);
-                    memoryManager.Free(blockBuffer);
-                    this.NoisyLog("Memory mappings rebuilt, there are {0} host blocks now.", hostBlocks.Length);
-                }
-            }
-        }
-
-        [Export]
-        private void TouchHostBlock(ulong offset)
-        {
-            this.NoisyLog("Trying to find the mapping for offset 0x{0:X}.", offset);
-            var mapping = currentMappings.FirstOrDefault(x => x.Segment.StartingOffset <= offset && offset <= x.Segment.StartingOffset + (x.Segment.Size - 1));
-            if(mapping == null)
-            {
-                throw new InvalidOperationException(string.Format("Could not find mapped segment for offset 0x{0:X}.", offset));
-            }
-            mapping.Segment.Touch();
-            mapping.Touched = true;
-            RebuildMemoryMappings();
-        }
-
-        private void Init()
-        {
-            memoryManager = new SimpleMemoryManager(this);
-            isPaused = true;
-
-            onTranslationBlockFetch = OnTranslationBlockFetch;
-
-            // PowerPC always uses the big-endian translation library
-            var endianSuffix = (Endianness == Endianess.BigEndian || Architecture.StartsWith("ppc")) ? "be" : "le";
-
-            libraryFile = PlatformFileLoader.CopyPlatformFile($"translate-{Architecture}-{endianSuffix}.so");
-
-            binder = new NativeBinder(this, libraryFile);
-            MaximumBlockSize = DefaultMaximumBlockSize;
-
-            // Need to call these before initializing TCG, so to save us an immediate TB flush
-            // Note, that there is an additional hard limit within the translation library itself,
-            // that can prevent setting the new size of translation cache, with a warning log
-            var translationCacheSizeMin = (ulong)ConfigurationManager.Instance.Get("translation", "min-tb-size", DefaultMinimumTranslationCacheSize);
-            var translationCacheSizeMax = (ulong)ConfigurationManager.Instance.Get("translation", "max-tb-size", DefaultMaximumTranslationCacheSize);
-            TlibSetTranslationCacheConfiguration(translationCacheSizeMin, translationCacheSizeMax);
-
-            var result = TlibInit(Model);
-            if(result == -1)
-            {
-                throw new ConstructionException("Unknown CPU type");
-            }
-            if(cpuState != null)
-            {
-                var statePtr = TlibExportState();
-                Marshal.Copy(cpuState, 0, statePtr, cpuState.Length);
-                AfterLoad(statePtr);
-            }
-            if(externalMmuState != null)
-            {
-                var externalMmuStatePtr = TlibExportExternalMmuState();
-                Marshal.Copy(externalMmuState, 0, externalMmuStatePtr, externalMmuState.Length);
-            }
-
-            atomicId = TlibAtomicMemoryStateInit(AtomicMemoryStatePointer, atomicId);
-            if(atomicId == -1)
-            {
-                throw new ConstructionException("Failed to initialize atomic state, see the log for details");
-            }
-
-            HandleRamSetup();
-            ActivateNewHooks();
-            CyclesPerInstruction = 1;
-        }
-
-        [Export]
-        private void ReportAbort(string message)
-        {
-            this.Log(LogLevel.Error, "CPU abort [PC=0x{0:X}]: {1}.", PC.RawValue, message);
-            /* If the trace writer runs asynchronyously, we need to disable it.
-             * Otherwise it might catch the CpuAbortException when we cross the tlib boundary
-             * since the tracer can read emulated CPU registers (tlib callbacks)
-             * and catch the exception there, before the CPU thread does.
-             */
-            ExecutionTracerExtensions.DisableExecutionTracing(this);
-            throw new CpuAbortException(message);
-        }
-
-        private void HandleRamSetup()
-        {
-            foreach(var mapping in currentMappings)
-            {
-                var range = mapping.Segment.GetRange();
-                if(!disabledMemory.ContainsOverlappingRange(range))
-                {
-                    SetAccessMethod(range, asMemory: true);
-                }
-            }
-        }
-
-        [Export]
-        private void OnTranslationCacheSizeChange(ulong realSize)
-        {
-            this.Log(LogLevel.Debug, "Translation cache size was corrected to {0}B ({1}B).", Misc.NormalizeBinary(realSize), realSize);
-        }
-
-        private void OnTranslationBlockFetch(ulong offset)
-        {
-            var info = Bus.FindSymbolAt(offset, this);
-            if(info != string.Empty)
-            {
-                info = " - " + info;
-            }
-            this.Log(LogLevel.Info, "Fetching block @ 0x{0:X8}{1}", offset, info);
-        }
-
-        [Export]
-        private IntPtr GetDirty(IntPtr size)
-        {
-            var dirtyAddressesList = machine.GetNewDirtyAddressesForCore(this);
-            var newAddressesCount = dirtyAddressesList.Length;
-
-            if(newAddressesCount > 0)
-            {
-                dirtyAddressesPtr = memoryManager.Reallocate(dirtyAddressesPtr, new IntPtr(newAddressesCount * 8));
-                Marshal.Copy(dirtyAddressesList, 0, dirtyAddressesPtr, newAddressesCount);
-            }
-            Marshal.WriteInt64(size, newAddressesCount);
-
-            return dirtyAddressesPtr;
-        }
-
-        [Export]
-        private void OnMassBroadcastDirty(IntPtr arrayStart, int size)
-        {
-            var tempArray = new long[size];
-            Marshal.Copy(arrayStart, tempArray, 0, size);
-            machine.AppendDirtyAddresses(this, tempArray);
-        }
-
-        [Export]
-        private void OnMemoryAccess(ulong pc, uint operation, ulong virtualAddress, uint width, ulong value)
-        {
-            // We don't care if translation fails here (the address is unchanged in this case)
-            TryTranslateAddress(virtualAddress, Misc.MemoryOperationToMpuAccess((MemoryOperation)operation), out var physicalAddress);
-            memoryAccessHook?.Invoke(pc, (MemoryOperation)operation, virtualAddress, physicalAddress, width, value);
-        }
-
-        private void RemoveHookAtInterruptBegin(Action<ulong> hook)
-        {
-            interruptBeginHook -= hook;
-            if(interruptBeginHook == null)
-            {
-                TlibSetInterruptBeginHookPresent(0u);
-            }
-        }
-
-        [Export]
-        private ulong GetTotalElapsedCycles()
-        {
-            return this.ElapsedCycles;
-        }
-
-        [Export]
-        private uint IsMemoryDisabled(ulong start, ulong size)
-        {
-            return disabledMemory.ContainsOverlappingRange(start.By(size)) ? 1u : 0u;
-        }
-
-        /// <remarks>
-        /// This method should be called from tlib only, and never from C#, since it uses `ObtainGenericPauseGuard`
-        /// see: <see cref="ObtainGenericPauseGuard" /> for more information.
-        /// </remarks>
-        [Export]
-        private void OnWfiStateChange(int isInWfi)
-        {
-            using(ObtainGenericPauseGuard())
-            {
-                wfiStateChangeHook?.Invoke(isInWfi > 0);
-            }
-        }
-
-        /// <remarks>
-        /// This method should be called from tlib only, and never from C#, since it uses `ObtainGenericPauseGuard`
-        /// see: <see cref="ObtainGenericPauseGuard" /> for more information.
-        /// </remarks>
-        [Export]
-        private uint OnBlockBegin(ulong address, uint size)
-        {
-            ReactivateHooks();
-
-            using(ObtainGenericPauseGuard())
-            {
-                blockBeginInternalHook?.Invoke(address, size);
-                blockBeginUserHook?.Invoke(address, size);
-            }
-
-            return (currentHaltedState || isPaused) ? 0 : 1u;
         }
 
         [Export]
@@ -1962,19 +1666,6 @@ namespace Antmicro.Renode.Peripherals.CPU
             this.Log(LogLevel.Info, "Begin of the interrupt: {0}", GetExceptionDescription(exceptionIndex));
         }
 
-        /// <remarks>
-        /// This method should be called from tlib only, and never from C#, since it uses `ObtainGenericPauseGuard`
-        /// see: <see cref="ObtainGenericPauseGuard" /> for more information.
-        /// </remarks>
-        [Export]
-        private void OnBlockFinished(ulong pc, uint executedInstructions)
-        {
-            using(ObtainGenericPauseGuard())
-            {
-                blockFinishedHook?.Invoke(pc, executedInstructions);
-            }
-        }
-
         private void SetInternalHookAtBlockBegin(Action<ulong, uint> hook)
         {
             using(machine?.ObtainPausedState(true))
@@ -2027,7 +1718,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             return true;
         }
 
-        private void SetAccessMethod(Range range, bool asMemory)
+        private void SetAccessMethod(Range range, bool asMemory, MappedAccess mappedAccess)
         {
             using(machine?.ObtainPausedState(true))
             {
@@ -2041,7 +1732,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
                 if(asMemory)
                 {
-                    TlibMapRange(range.StartAddress, range.Size);
+                    TlibMapRange(range.StartAddress, range.Size, (uint)mappedAccess);
                 }
                 else
                 {
@@ -2063,6 +1754,345 @@ namespace Antmicro.Renode.Peripherals.CPU
             }
         }
 
+        /// <remarks>
+        /// This method should be called from tlib only, and never from C#, since it uses `ObtainGenericPauseGuard`
+        /// see: <see cref="ObtainGenericPauseGuard" /> for more information.
+        /// </remarks>
+        [Export]
+        private uint OnBlockBegin(ulong address, uint size)
+        {
+            ReactivateHooks();
+
+            using(ObtainGenericPauseGuard())
+            {
+                blockBeginInternalHook?.Invoke(address, size);
+                blockBeginUserHook?.Invoke(address, size);
+            }
+
+            return (currentHaltedState || isPaused) ? 0 : 1u;
+        }
+
+        /// <remarks>
+        /// This method should be called from tlib only, and never from C#, since it uses `ObtainGenericPauseGuard`
+        /// see: <see cref="ObtainGenericPauseGuard" /> for more information.
+        /// </remarks>
+        [Export]
+        private void OnWfiStateChange(int isInWfi)
+        {
+            using(ObtainGenericPauseGuard())
+            {
+                wfiStateChangeHook?.Invoke(isInWfi > 0);
+            }
+        }
+
+        /// <remarks>
+        /// This method should be called from tlib only, and never from C#, since it uses `ObtainGenericPauseGuard`
+        /// see: <see cref="ObtainGenericPauseGuard" /> for more information.
+        /// </remarks>
+        [Export]
+        private void OnBlockFinished(ulong pc, uint executedInstructions)
+        {
+            using(ObtainGenericPauseGuard())
+            {
+                blockFinishedHook?.Invoke(pc, executedInstructions);
+            }
+        }
+
+        [Export]
+        private ulong GetTotalElapsedCycles()
+        {
+            return this.ElapsedCycles;
+        }
+
+        [Export]
+        private uint IsMemoryDisabled(ulong start, ulong size)
+        {
+            return disabledMemory.ContainsOverlappingRange(start.By(size)) ? 1u : 0u;
+        }
+#pragma warning restore 649
+
+        private void UpdateBlockBeginHookPresent()
+        {
+            TlibSetBlockBeginHookPresent((blockBeginInternalHook != null || blockBeginUserHook != null || IsSingleStepMode || hooks.IsAnyInactive) ? 1u : 0u);
+        }
+
+        private void ReactivateHooks() => hooks.Reactivate();
+
+        [Export]
+        private void LogDisassembly(ulong pc, uint size, uint flags)
+        {
+            if(LogFile == null)
+            {
+                return;
+            }
+            if(Disassembler == null)
+            {
+                return;
+            }
+
+            if(!TryTranslateAddress(pc, MpuAccess.InstructionFetch, out var phy))
+            {
+                this.Log(LogLevel.Warning, "Failed to translate address 0x{0:X} while trying to log instruction disassembly", pc);
+                return;
+            }
+            var symbol = Bus.FindSymbolAt(pc, this);
+            var tab = Bus.ReadBytes(phy, (int)size, true, context: this);
+            Disassembler.DisassembleBlock(pc, tab, flags, false, out var disas);
+
+            if(disas == null)
+            {
+                return;
+            }
+
+            using(var file = File.AppendText(LogFile))
+            {
+                file.WriteLine("-------------------------");
+                if(size > 0)
+                {
+                    file.Write("IN: {0} ", symbol ?? string.Empty);
+                    if(phy != pc)
+                    {
+                        file.WriteLine("(physical: 0x{0:x8}, virtual: 0x{1:x8})", phy, pc);
+                    }
+                    else
+                    {
+                        file.WriteLine("(address: 0x{0:x8})", phy);
+                    }
+                }
+                else
+                {
+                    // special case when disassembling magic addresses in Cortex-M
+                    file.WriteLine("Magic PC value detected: 0x{0:x8}", flags > 0 ? pc | 1 : pc);
+                }
+
+                file.WriteLine(string.IsNullOrWhiteSpace(disas) ? string.Format("Cannot disassemble from 0x{0:x8} to 0x{1:x8}", pc, pc + size) : disas);
+                file.WriteLine(string.Empty);
+            }
+        }
+
+        /// <summary>
+        /// See <see cref="CPUCore.MultiprocessingId" /> for explanation on how this property should be interpreted and used.
+        /// Here, we can propagate this value to translation library, e.g. so it can be reflected in CPU's registers
+        /// </summary>
+        [Export]
+        private uint GetMpIndex()
+        {
+            return MultiprocessingId;
+        }
+
+        private void TlibSetIrqWrapped(int number, bool state)
+        {
+            var decodedInterrupt = DecodeInterrupt(number);
+            if(!decodedIrqs.TryGetValue(decodedInterrupt, out var irqs))
+            {
+                irqs = new HashSet<int>();
+                decodedIrqs.Add(decodedInterrupt, irqs);
+            }
+            this.Log(LogLevel.Noisy, "Setting CPU IRQ #{0} to {1}", number, state);
+            if(state)
+            {
+                irqs.Add(number);
+                TlibSetIrq((int)decodedInterrupt, 1);
+            }
+            else
+            {
+                irqs.Remove(number);
+                if(irqs.Count == 0)
+                {
+                    TlibSetIrq((int)decodedInterrupt, 0);
+                }
+            }
+        }
+
+        private void DeactivateHooks(ulong address) => hooks.DeactivateHooks(address);
+
+        [Export]
+        private IntPtr Allocate(IntPtr size)
+        {
+            return memoryManager.Allocate(size);
+        }
+
+        private CpuThreadPauseGuard ObtainPauseGuardForWriting(ulong address, SysbusAccessWidth width, ulong value)
+        {
+            pauseGuard.InitializeForWriting(address, width, value);
+            return pauseGuard;
+        }
+
+        private void RebuildMemoryMappings()
+        {
+            checked
+            {
+                var hostBlocks = currentMappings.Where(x => x.Touched).Select(x => x.Segment)
+                    .Select(x => new HostMemoryBlock { Start = x.StartingOffset, Size = x.Size, HostPointer = x.Pointer })
+                    .OrderBy(x => x.HostPointer.ToInt64()).ToArray();
+                if(hostBlocks.Length > 0)
+                {
+                    var blockBuffer = memoryManager.Allocate(new IntPtr(Marshal.SizeOf(typeof(HostMemoryBlock)) * hostBlocks.Length));
+                    BlitArray(blockBuffer, hostBlocks.OrderBy(x => x.HostPointer.ToInt64()).Cast<dynamic>().ToArray());
+                    RenodeSetHostBlocks(blockBuffer, hostBlocks.Length);
+                    memoryManager.Free(blockBuffer);
+                    this.NoisyLog("Memory mappings rebuilt, there are {0} host blocks now.", hostBlocks.Length);
+                }
+                else
+                {
+                    // Removing the last touched mapping must also discard its native pointer.
+                    RenodeFreeHostBlocks();
+                }
+            }
+        }
+
+        [Export]
+        private uint IsInDebugMode()
+        {
+            return InDebugMode ? 1u : 0u;
+        }
+
+        private void Init()
+        {
+            memoryManager = new SimpleMemoryManager(this);
+            isPaused = true;
+
+            onTranslationBlockFetch = OnTranslationBlockFetch;
+
+            // PowerPC always uses the big-endian translation library
+            var endianSuffix = (Endianness == Endianess.BigEndian || Architecture.StartsWith("ppc")) ? "be" : "le";
+
+            libraryFile = PlatformFileLoader.CopyPlatformFile($"translate-{Architecture}-{endianSuffix}.so");
+
+            binder = new NativeBinder(this, libraryFile);
+            MaximumBlockSize = DefaultMaximumBlockSize;
+
+            // Need to call these before initializing TCG, so to save us an immediate TB flush
+            // Note, that there is an additional hard limit within the translation library itself,
+            // that can prevent setting the new size of translation cache, with a warning log
+            var translationCacheSizeMin = (ulong)ConfigurationManager.Instance.Get("translation", "min-tb-size", DefaultMinimumTranslationCacheSize);
+            var translationCacheSizeMax = (ulong)ConfigurationManager.Instance.Get("translation", "max-tb-size", DefaultMaximumTranslationCacheSize);
+            TlibSetTranslationCacheConfiguration(translationCacheSizeMin, translationCacheSizeMax);
+
+            var result = TlibInit(Model);
+            if(result == -1)
+            {
+                throw new ConstructionException("Unknown CPU type");
+            }
+            if(cpuState != null)
+            {
+                var statePtr = TlibExportState();
+                Marshal.Copy(cpuState, 0, statePtr, cpuState.Length);
+                AfterLoad(statePtr);
+            }
+            if(externalMmuState != null)
+            {
+                var externalMmuStatePtr = TlibExportExternalMmuState();
+                Marshal.Copy(externalMmuState, 0, externalMmuStatePtr, externalMmuState.Length);
+            }
+
+            atomicId = TlibAtomicMemoryStateInit(AtomicMemoryStatePointer, atomicId);
+            if(atomicId == -1)
+            {
+                throw new ConstructionException("Failed to initialize atomic state, see the log for details");
+            }
+
+            HandleRamSetup();
+            ActivateNewHooks();
+            CyclesPerInstruction = 1;
+        }
+
+        private void RemoveHookAtInterruptBegin(Action<ulong> hook)
+        {
+            interruptBeginHook -= hook;
+            if(interruptBeginHook == null)
+            {
+                TlibSetInterruptBeginHookPresent(0u);
+            }
+        }
+
+        [Export]
+        private void TouchHostBlock(ulong offset)
+        {
+            this.NoisyLog("Trying to find the mapping for offset 0x{0:X}.", offset);
+            var mapping = currentMappings.FirstOrDefault(x => x.Segment.StartingOffset <= offset && offset <= x.Segment.StartingOffset + (x.Segment.Size - 1));
+            if(mapping == null)
+            {
+                throw new InvalidOperationException(string.Format("Could not find mapped segment for offset 0x{0:X}.", offset));
+            }
+            mapping.Segment.Touch();
+            mapping.Touched = true;
+            RebuildMemoryMappings();
+        }
+
+        [Export]
+        private void OnMassBroadcastDirty(IntPtr arrayStart, int size)
+        {
+            var tempArray = new long[size];
+            Marshal.Copy(arrayStart, tempArray, 0, size);
+            machine.AppendDirtyAddresses(this, tempArray);
+        }
+
+        [Export]
+        private IntPtr GetDirty(IntPtr size)
+        {
+            var dirtyAddressesList = machine.GetNewDirtyAddressesForCore(this);
+            var newAddressesCount = dirtyAddressesList.Length;
+
+            if(newAddressesCount > 0)
+            {
+                dirtyAddressesPtr = memoryManager.Reallocate(dirtyAddressesPtr, new IntPtr(newAddressesCount * 8));
+                Marshal.Copy(dirtyAddressesList, 0, dirtyAddressesPtr, newAddressesCount);
+            }
+            Marshal.WriteInt64(size, newAddressesCount);
+
+            return dirtyAddressesPtr;
+        }
+
+        [Export]
+        private void OnMemoryAccess(ulong pc, uint operation, ulong virtualAddress, uint width, ulong value)
+        {
+            // We don't care if translation fails here (the address is unchanged in this case)
+            TryTranslateAddress(virtualAddress, Misc.MemoryOperationToMpuAccess((MemoryOperation)operation), out var physicalAddress);
+            memoryAccessHook?.Invoke(pc, (MemoryOperation)operation, virtualAddress, physicalAddress, width, value);
+        }
+
+        [Export]
+        private void OnTranslationCacheSizeChange(ulong realSize)
+        {
+            this.Log(LogLevel.Debug, "Translation cache size was corrected to {0}B ({1}B).", Misc.NormalizeBinary(realSize), realSize);
+        }
+
+        private void HandleRamSetup()
+        {
+            foreach(var mapping in currentMappings)
+            {
+                var range = mapping.Segment.GetRange();
+                if(!disabledMemory.ContainsOverlappingRange(range))
+                {
+                    SetAccessMethod(range, asMemory: true, mapping.Segment.MappedAccess);
+                }
+            }
+        }
+
+        [Export]
+        private void ReportAbort(string message)
+        {
+            this.Log(LogLevel.Error, "CPU abort [PC=0x{0:X}]: {1}.", PC.RawValue, message);
+            /* If the trace writer runs asynchronyously, we need to disable it.
+             * Otherwise it might catch the CpuAbortException when we cross the tlib boundary
+             * since the tracer can read emulated CPU registers (tlib callbacks)
+             * and catch the exception there, before the CPU thread does.
+             */
+            ExecutionTracerExtensions.DisableExecutionTracing(this);
+            throw new CpuAbortException(message);
+        }
+
+        private void OnTranslationBlockFetch(ulong offset)
+        {
+            var info = Bus.FindSymbolAt(offset, this);
+            if(info != string.Empty)
+            {
+                info = " - " + info;
+            }
+            this.Log(LogLevel.Info, "Fetching block @ 0x{0:X8}{1}", offset, info);
+        }
+
         private IntPtr AtomicMemoryStatePointer =>
             UseMachineAtomicState
                 ? machine.AtomicMemoryStatePointer
@@ -2078,60 +2108,62 @@ namespace Antmicro.Renode.Peripherals.CPU
                 ? machine.StoreTableBits
                 : localAtomicState.StoreTableBits;
 
-        private ExternalMmuPosition externalMmuPosition;
+        private Action<bool> wfiStateChangeHook;
+        private MemoryAccessHook memoryAccessHook;
+
+        [Transient]
+        private NativeBinder binder;
+        private volatile bool wakeUpFromWfiRequested;
+
+        private List<SegmentMapping> currentMappings;
+
+        private bool logTranslatedBlocks;
+
+        [Transient]
+        private SimpleMemoryManager memoryManager;
+        private LogFunctionNamesState? logFunctionNamesCurrentState;
+        private Action<ulong, uint> blockFinishedHook;
+
+        private bool pendingTranslationCacheClearing;
+        private ExternalMmuFaultHook mmuFaultHook;
+
+        [Transient]
+        private bool disposed;
+        private bool isInterruptLoggingEnabled;
+        private Action<ulong> interruptEndHook;
+        private byte[] cpuState;
+        private Action<ulong, uint> blockBeginUserHook;
+
+        [Transient]
+        private string libraryFile;
+
+        private Action<ulong, uint> blockBeginInternalHook;
+
+        [Transient]
+        private List<IntPtr> addressesToInvalidate;
+
+        private bool logTranslationBlockFetchEnabled;
+        private int? slot;
+        private TlibExecutionResult lastTlibResult;
+
+        [Transient]
+        private IntPtr dirtyAddressesPtr = IntPtr.Zero;
+
+        [Transient]
+        private TranslationBlockFetchCallback onTranslationBlockFetch;
+        private byte[] externalMmuState;
 
         /// <summary>
         /// <see cref="atomicId" /> acts as a binder between the CPU and atomic state.
         /// It's used to restore the atomic state after deserialization
         /// </summary>
         private int atomicId;
-        private byte[] cpuState;
-        private byte[] externalMmuState;
 
-        [Transient]
-        private TranslationBlockFetchCallback onTranslationBlockFetch;
-
-        [Transient]
-        private IntPtr dirtyAddressesPtr = IntPtr.Zero;
-        private TlibExecutionResult lastTlibResult;
-        private int? slot;
-
-        private bool logTranslationBlockFetchEnabled;
-
-        [Transient]
-        private List<IntPtr> addressesToInvalidate;
-
-        private Action<ulong, uint> blockBeginInternalHook;
-
-        [Transient]
-        private string libraryFile;
-        private Action<ulong, uint> blockBeginUserHook;
-        private Action<ulong> interruptBeginHook;
-        private Action<ulong> interruptEndHook;
-        private ExternalMmuFaultHook mmuFaultHook;
-        private MemoryAccessHook memoryAccessHook;
-        private Action<bool> wfiStateChangeHook;
-        private volatile bool wakeUpFromWfiRequested;
-
-        private List<SegmentMapping> currentMappings;
-
-        [Transient]
-        private NativeBinder binder;
-
-        private bool logTranslatedBlocks;
-        private bool isInterruptLoggingEnabled;
-        private LogFunctionNamesState? logFunctionNamesCurrentState;
-        private Action<ulong, uint> blockFinishedHook;
-
-        private bool pendingTranslationCacheClearing;
-
-        [Transient]
-        private SimpleMemoryManager memoryManager;
-
-        [Transient]
-        private bool disposed;
+        private ExternalMmuPosition externalMmuPosition;
 
         private string logFile;
+        private Action<ulong> interruptBeginHook;
+
         private readonly HookDescriptorBase hooks;
 
         private readonly AtomicState localAtomicState;
@@ -2279,7 +2311,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         private readonly Action<uint> TlibSetSyncPcEveryInstructionDisabled;
 
         [Import]
-        private readonly Action<ulong, ulong> TlibMapRange;
+        private readonly Action<ulong, ulong, uint> TlibMapRange;
 
         [Import]
         private readonly Action<int> TlibSetOnBlockTranslationEnabled;
@@ -2355,6 +2387,12 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action<ulong, ulong, ulong> TlibEnableWriteCache;
+
+        [Import]
+        private readonly Func<uint> TlibGetBusFaultAddress;
+
+        [Import]
+        private readonly Action<uint, int> TlibRaiseBusFault;
 #pragma warning restore 649
 
         private readonly ConcurrentQueue<Action> actionsToExecuteOnCpuThread = new ConcurrentQueue<Action>();
@@ -2369,6 +2407,14 @@ namespace Antmicro.Renode.Peripherals.CPU
         private const int DefaultMinimumTranslationCacheSize = 32 * 1024 * 1024; // 32 MiB
 
         private const int DefaultMaximumBlockSize = 0x7FF;
+
+        // Must be in sync with cpu-defs:bus_fault_access_mode
+        public enum BusFaultAccessMode
+        {
+            None = 0,
+            Store = 1,
+            Load = 2,
+        }
 
         protected sealed class CpuThreadPauseGuard : IDisposable
         {
@@ -2566,13 +2612,12 @@ namespace Antmicro.Renode.Peripherals.CPU
             public IntPtr Allocate(IntPtr size)
             {
                 var ptr = Marshal.AllocHGlobal(size);
-                var sizeNormalized = Misc.NormalizeBinary((double)size);
                 if(!ourPointers.TryAdd(ptr, (long)size))
                 {
-                    throw new InvalidOperationException($"Trying to allocate a {sizeNormalized}B pointer that already exists is the memory database.");
+                    throw new InvalidOperationException($"Trying to allocate a {Misc.NormalizeBinary((double)size)}B pointer that already exists in the memory database.");
                 }
                 Interlocked.Add(ref allocated, (long)size);
-                parent.NoisyLog("Allocated {0}B pointer at 0x{1:X}.", sizeNormalized, ptr);
+                parent.NoisyLog($"Allocated {Misc.NormalizeBinary((double)size)}B pointer at 0x{ptr:X}.");
                 PrintAllocated();
                 return ptr;
             }
@@ -2593,7 +2638,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                     throw new InvalidOperationException($"Trying to reallocate a pointer at 0x{oldPointer:X} which wasn't allocated by this memory manager.");
                 }
                 var ptr = Marshal.ReAllocHGlobal(oldPointer, newSize);
-                parent.NoisyLog("Reallocated a pointer: old size {0}B at 0x{1:X}, new size {2}B at 0x{3:X}.", Misc.NormalizeBinary(oldSize), oldPointer, Misc.NormalizeBinary((double)newSize), ptr);
+                parent.NoisyLog($"Reallocated a pointer: old size {Misc.NormalizeBinary(oldSize)}B at 0x{oldPointer:X}, new size {Misc.NormalizeBinary((double)newSize)}B at 0x{ptr:X}.");
                 Interlocked.Add(ref allocated, (long)newSize - oldSize);
                 ourPointers.TryAdd(ptr, (long)newSize);
                 return ptr;
@@ -2605,7 +2650,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     throw new InvalidOperationException($"Trying to free a pointer at 0x{ptr:X} which wasn't allocated by this memory manager.");
                 }
-                parent.NoisyLog("Deallocated a {0}B pointer at 0x{1:X}.", Misc.NormalizeBinary(oldSize), ptr);
+                parent.NoisyLog($"Deallocated a {Misc.NormalizeBinary(oldSize)}B pointer at 0x{ptr:X}.");
                 Marshal.FreeHGlobal(ptr);
                 Interlocked.Add(ref allocated, -oldSize);
             }
@@ -2620,7 +2665,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
             private void PrintAllocated()
             {
-                parent.NoisyLog("Allocated is now {0}B.", Misc.NormalizeBinary(Interlocked.Read(ref allocated)));
+                parent.NoisyLog($"Allocated is now {Misc.NormalizeBinary(Interlocked.Read(ref allocated))}.");
             }
 
             private long allocated;

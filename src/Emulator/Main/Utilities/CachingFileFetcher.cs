@@ -30,11 +30,13 @@ namespace Antmicro.Renode.Utilities
     {
         static CachingFileFetcher()
         {
+#pragma warning disable SYSLIB0014 // ServicePointManager settings still apply to WebClient, which this class uses
             ServicePointManager.ServerCertificateValidationCallback = delegate
             {
                 return true;
             };
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls11 | SecurityProtocolType.Tls12;
+#pragma warning restore SYSLIB0014
         }
 
         public CachingFileFetcher()
@@ -583,7 +585,7 @@ namespace Antmicro.Renode.Utilities
         {
             protected override WebRequest GetWebRequest(Uri uri)
             {
-                WebRequest w = base.GetWebRequest(uri);
+                var w = base.GetWebRequest(uri);
                 // This 15s timeout refers to the connection to the server, not the whole download duration
                 w.Timeout = 15 * 1000;
                 return w;

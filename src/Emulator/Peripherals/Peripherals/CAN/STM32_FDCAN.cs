@@ -22,6 +22,8 @@ using Antmicro.Renode.Time;
 using Antmicro.Renode.Utilities;
 using Antmicro.Renode.Utilities.Packets;
 
+using Range = Antmicro.Renode.Core.Range;
+
 namespace Antmicro.Renode.Peripherals.CAN
 {
     public class STM32_FDCAN : BasicDoubleWordPeripheral, ICAN, IKnownSize
@@ -55,7 +57,7 @@ namespace Antmicro.Renode.Peripherals.CAN
 
             rxDequeueThread = machine.ObtainManagedThread(() =>
             {
-                for(var i = 0; i < rxFIFOBuffers.Count(); i++)
+                for(var i = 0; i < rxFIFOBuffers.Length; i++)
                 {
                     lock(rxFIFOBuffers[i])
                     {
@@ -68,6 +70,19 @@ namespace Antmicro.Renode.Peripherals.CAN
             }, TimeInterval.FromMicroseconds(20), "FDCAN rxDequeueThread", this, () => rxFIFOBuffers.All((buf) => buf.Count() == 0));
 
             Reset();
+
+            this.messageRam.OnWrite += (offset, size) =>
+            {
+                var range = new Range((ulong)offset, (ulong)size);
+                if(range.Intersects(ExtendedFiltersRange))
+                {
+                    CacheFilters((long)MessageRAMOffsets.ExtendedFilters, (int)numberOfExtendedFilters.Value, out extendedFilters);
+                }
+                if(range.Intersects(StandardFiltersRange))
+                {
+                    CacheFilters((long)MessageRAMOffsets.StandardFilters, (int)numberOfStandardFilters.Value, out standardFilters);
+                }
+            };
         }
 
         public void DumpStandardFilters()
@@ -94,6 +109,9 @@ namespace Antmicro.Renode.Peripherals.CAN
             UpdateTimerConfiguration();
             UpdateInterrupts();
             lastHighPrioBufferIndex.Value = 2;
+
+            CacheFilters((long)MessageRAMOffsets.ExtendedFilters, (int)numberOfExtendedFilters.Value, out extendedFilters);
+            CacheFilters((long)MessageRAMOffsets.StandardFilters, (int)numberOfStandardFilters.Value, out standardFilters);
         }
 
         public void OnFrameReceived(CANMessageFrame message)
@@ -118,7 +136,7 @@ namespace Antmicro.Renode.Peripherals.CAN
 
             var filterIndex = 0;
             IFilterElement filter;
-            if(!(message.ExtendedFormat ? AcceptanceFilterMessage<ExtendedFilterElement>(message, out filterIndex, out filter) : AcceptanceFilterMessage<StandardFilterElement>(message, out filterIndex, out filter)))
+            if(!(message.ExtendedFormat ? AcceptanceFilterMessage<ExtendedFilterElement>(message, extendedFilters, out filterIndex, out filter) : AcceptanceFilterMessage<StandardFilterElement>(message, standardFilters, out filterIndex, out filter)))
             {
                 // Check config registers for how unmatched frames are handled
                 var nonMatchingFramesMode = message.ExtendedFormat ? acceptNonMatchingFramesExtended.Value : acceptNonMatchingFramesStandard.Value;
@@ -295,9 +313,11 @@ namespace Antmicro.Renode.Peripherals.CAN
                 .WithChangeCallback((_, __) => UpdateInterrupts());
             Registers.GlobalFilterConfigRegister.Define(this, name: "FDCAN_RXGFC")
                 .WithReservedBits(28, 4)
-                .WithConditionallyWritableValueField(24, 4, out numberOfExtendedFilters, ConfigChangeEnabled, name: "LSE")
+                .WithConditionallyWritableValueField(24, 4, out numberOfExtendedFilters, ConfigChangeEnabled, name: "LSE",
+                    changeCallback: (_, __) => CacheFilters((long)MessageRAMOffsets.ExtendedFilters, (int)numberOfExtendedFilters.Value, out extendedFilters))
                 .WithReservedBits(21, 3)
-                .WithConditionallyWritableValueField(16, 5, out numberOfStandardFilters, ConfigChangeEnabled, name: "LSS")
+                .WithConditionallyWritableValueField(16, 5, out numberOfStandardFilters, ConfigChangeEnabled, name: "LSS",
+                    changeCallback: (_, __) => CacheFilters((long)MessageRAMOffsets.StandardFilters, (int)numberOfStandardFilters.Value, out standardFilters))
                 .WithReservedBits(10, 6)
                 .WithConditionallyWritableFlag(9, out fifo0Overwrite, ConfigChangeEnabled, name: "F0OM")
                 .WithConditionallyWritableFlag(8, out fifo1Overwrite, ConfigChangeEnabled, name: "F1OM")
@@ -482,31 +502,40 @@ namespace Antmicro.Renode.Peripherals.CAN
             UpdateInterrupts();
         }
 
-        private bool AcceptanceFilterMessage<T>(CANMessageFrame message, out int filterIndex, out IFilterElement matchingFilter)
+        private bool AcceptanceFilterMessage<T>(CANMessageFrame message, T[] filters, out int filterIndex, out IFilterElement matchingFilter)
         where T : IFilterElement
         {
-            var filterLength = Packet.CalculateLength<T>();
-            filterIndex = 0;
-            matchingFilter = default(T);
-            for(filterIndex = 0; filterIndex < (int)(message.ExtendedFormat ? numberOfExtendedFilters.Value : numberOfStandardFilters.Value); filterIndex++)
+            for(var i = 0; i < filters.Length; i++)
             {
-                // Filters are parsed in order, and stop at first matching
-                var filterBase = message.ExtendedFormat ? MessageRAMOffsets.ExtendedFilters : MessageRAMOffsets.StandardFilters;
-                matchingFilter = Packet.Decode<T>(messageRam.ReadBytes((long)filterBase + filterIndex * filterLength, filterLength));
-                if(matchingFilter.MatchesId((ushort)message.Id, (uint)extendedIDMask.Value))
+                if(filters[i].MatchesId((ushort)message.Id, (uint)extendedIDMask.Value))
                 {
+                    filterIndex = i;
+                    matchingFilter = filters[i];
                     this.DebugLog("Standard message accepted by filter {0}, ({1})", filterIndex, matchingFilter);
                     return true;
                 }
             }
+
+            filterIndex = 0;
+            matchingFilter = default;
             return false;
+        }
+
+        private void CacheFilters<T>(long offset, int count, out T[] filters)
+        {
+            var filterLength = Packet.CalculateLength<T>();
+            filters = new T[count];
+            for(var i = 0; i < count; i++)
+            {
+                filters[i] = Packet.Decode<T>(messageRam.ReadBytes(offset + i * filterLength, filterLength));
+            }
         }
 
         private void StoreReceivedMessage(CANMessageFrame message, int rxFifo, int filterIndex, bool nonMatchingFrame = false, bool highPriority = false)
         {
             lock(rxFIFOBuffers[rxFifo])
             {
-                if(rxFIFOFull[rxFifo].Value || rxFIFOBuffers[rxFifo].Any())
+                if(rxFIFOFull[rxFifo].Value || rxFIFOBuffers[rxFifo].Count != 0)
                 {
                     // The FIFO is full, so we buffer the function call to be executed later by the managed dequeuer thread
                     rxFIFOBuffers[rxFifo].Enqueue(() =>
@@ -599,16 +628,14 @@ namespace Antmicro.Renode.Peripherals.CAN
 
         private void UpdateInterrupts()
         {
-            // Mask out disabled interrupts
-            var interrupts = interruptStatusFlags.Zip(interruptEnableFlags, (st, en) => st.Value && en.Value);
             // Calculate IRQ for each interrupt group
-            var rxFIFO0 = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.RxFIFO0NewMessage, Interrupts.RxFIFO0MessageLost, index)).Any(x => x);
-            var rxFIFO1 = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.RxFIFO1NewMessage, Interrupts.RxFIFO1MessageLost, index)).Any(x => x);
-            var status = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.HighPriorityMessage, Interrupts.TransmissionCancellationFinished, index)).Any(x => x);
-            var txFIFO = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.TxFIFOEmpty, Interrupts.TxEventFIFOElementLost, index)).Any(x => x);
-            var misc = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.TimestampWraparound, Interrupts.TimeoutOccured, index)).Any(x => x);
-            var bitError = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.ErrorLoggingOverflow, Interrupts.ErrorPassive, index)).Any(x => x);
-            var protocolError = interrupts.Where((_, index) => SelectInterruptRange(Interrupts.WarningStatus, Interrupts.AccessToReservedAddress, index)).Any(x => x);
+            var rxFIFO0 = AnyInterruptInRange(Interrupts.RxFIFO0NewMessage, Interrupts.RxFIFO0MessageLost);
+            var rxFIFO1 = AnyInterruptInRange(Interrupts.RxFIFO1NewMessage, Interrupts.RxFIFO1MessageLost);
+            var status = AnyInterruptInRange(Interrupts.HighPriorityMessage, Interrupts.TransmissionCancellationFinished);
+            var txFIFO = AnyInterruptInRange(Interrupts.TxFIFOEmpty, Interrupts.TxEventFIFOElementLost);
+            var misc = AnyInterruptInRange(Interrupts.TimestampWraparound, Interrupts.TimeoutOccured);
+            var bitError = AnyInterruptInRange(Interrupts.ErrorLoggingOverflow, Interrupts.ErrorPassive);
+            var protocolError = AnyInterruptInRange(Interrupts.WarningStatus, Interrupts.AccessToReservedAddress);
             // Finally calculate each interrupt line based on group line select register and line enable flags
             Int1.Set(line1InterruptEnable.Value && (
                 (rxFIFO0 && rxFIFO0MessageLineSelect.Value) ||
@@ -630,10 +657,17 @@ namespace Antmicro.Renode.Peripherals.CAN
             ));
         }
 
-        private bool SelectInterruptRange(Interrupts firstInterrupt, Interrupts lastInterrupt, int index)
+        private bool AnyInterruptInRange(Interrupts firstInterrupt, Interrupts lastInterrupt)
         {
             DebugHelper.Assert(firstInterrupt < lastInterrupt, $"{firstInterrupt} must be smaller than {lastInterrupt}");
-            return ((uint)firstInterrupt <= index) && ((uint)lastInterrupt >= index);
+            for(var i = (int)firstInterrupt; i <= (int)lastInterrupt; i++)
+            {
+                if(interruptEnableFlags[i].Value && interruptStatusFlags[i].Value)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void OnTimeoutCounterWritten()
@@ -843,6 +877,8 @@ namespace Antmicro.Renode.Peripherals.CAN
         private IValueRegisterField inputClockDivider;
         private IFlagRegisterField bitRateSwitching;
         private IValueRegisterField requestPendingFlags;
+        private StandardFilterElement[] standardFilters;
+        private ExtendedFilterElement[] extendedFilters;
         private readonly IFlagRegisterField[] rxFIFOFull;
         private readonly IValueRegisterField[] rxFIFOPutIndex;
         private readonly IValueRegisterField[] rxFIFOGetIndex;
@@ -852,6 +888,9 @@ namespace Antmicro.Renode.Peripherals.CAN
         private readonly LimitTimer timestampCounter;
         private readonly LimitTimer timeoutCounter;
         private readonly uint kernelFrequency;
+
+        private static readonly Range StandardFiltersRange = new Range((ulong)MessageRAMOffsets.StandardFilters, (ulong)MessageRAMOffsets.ExtendedFilters - (ulong)MessageRAMOffsets.StandardFilters);
+        private static readonly Range ExtendedFiltersRange = new Range((ulong)MessageRAMOffsets.ExtendedFilters, (ulong)MessageRAMOffsets.RxFIFO0 - (ulong)MessageRAMOffsets.ExtendedFilters);
 
         private const int MessageBufferHeaderSize = 8;
         private const int MessageBufferMaxDataBytes = 64;

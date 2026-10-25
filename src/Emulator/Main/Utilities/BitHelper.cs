@@ -36,6 +36,12 @@ namespace Antmicro.Renode.Utilities
             return -1;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool IsOneHot(ulong value)
+        {
+            return ((value & (value - 1)) == 0);
+        }
+
         public static long Bit(byte b)
         {
             return (0x1 << b);
@@ -783,6 +789,36 @@ namespace Antmicro.Renode.Utilities
                 res[^1] = ToUInt32(data, data.Length & ~3, data.Length % 4, littleEndian);
             }
             return res;
+        }
+
+        public static void ToUintAndCopy(byte[] src, uint[] dst, bool littleEndian)
+        {
+            Array.Clear(dst, 0, dst.Length);
+            uint[] tmp = BitHelper.ToUInt32Array(src, littleEndian);
+
+            if(tmp.Length > dst.Length)
+            {
+                throw new ArgumentException("Source data is too large for the destination buffer", nameof(src));
+            }
+
+            Array.Copy(tmp, dst, tmp.Length);
+        }
+
+        public static byte[] ToBigEndianBytes(uint[] array)
+        {
+            var result = new byte[array.Length * 4];
+            int index = 0;
+            foreach(var val in array)
+            {
+                var bytes = BitConverter.GetBytes(val);
+                if(BitConverter.IsLittleEndian)
+                {
+                    Array.Reverse(bytes);
+                }
+                Buffer.BlockCopy(bytes, 0, result, index, 4);
+                index += 4;
+            }
+            return result;
         }
 
         public const int BitsPerByte = 8;

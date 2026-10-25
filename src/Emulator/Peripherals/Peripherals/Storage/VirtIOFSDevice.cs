@@ -91,7 +91,10 @@ namespace Antmicro.Renode.Peripherals.Storage
             }
 
             this.Log(LogLevel.Debug, "FUSE request header: {0}", Misc.PrettyPrintCollection(fuseInHdr));
-            fsSocket.Send(fuseInHdr);
+            if(!TrySend(fuseInHdr))
+            {
+                return false;
+            }
 
             var fuseInLen = BitConverter.ToInt32(fuseInHdr, 0);
             if(!vqueue.TryReadFromBuffers(fuseInLen - FuseInHdrLen, out var fuseInData))
@@ -100,11 +103,23 @@ namespace Antmicro.Renode.Peripherals.Storage
                 return false;
             }
             this.Log(LogLevel.Debug, "FUSE request data: {0}", Misc.PrettyPrintCollection(fuseInData));
-            fsSocket.Send(fuseInData);
+            if(!TrySend(fuseInData))
+            {
+                return false;
+            }
 
+            var fuseOpCode = (FuseOpCodes)BitConverter.ToInt32(fuseInHdr, 4);
+            this.Log(LogLevel.Debug, "FUSE opcode: {0}", fuseOpCode.ToString());
+            if(!ExpectResponse(fuseOpCode))
+            {
+                return true;
+            }
             // Read response from UDS //
             var socketHdr = new byte[FuseOutHdrLen];
-            fsSocket.Receive(socketHdr);
+            if(!TryReceive(socketHdr))
+            {
+                return false;
+            }
             this.Log(LogLevel.Debug, "FUSE response header: {0}", Misc.PrettyPrintCollection(socketHdr));
             if(!vqueue.TryWriteToBuffers(socketHdr))
             {
@@ -116,7 +131,10 @@ namespace Antmicro.Renode.Peripherals.Storage
             if(fuseOutLen > FuseOutHdrLen)
             {
                 byte[] socketData = new byte[fuseOutLen-FuseOutHdrLen];
-                fsSocket.Receive(socketData);
+                if(!TryReceive(socketData))
+                {
+                    return false;
+                }
                 this.Log(LogLevel.Debug, "FUSE response data: {0}", Misc.PrettyPrintCollection(socketData));
                 vqueue.TryWriteToBuffers(socketData);
             }
@@ -145,6 +163,56 @@ namespace Antmicro.Renode.Peripherals.Storage
                 .WithValueField(0, 32, FieldMode.Read, name: "notify_buf_size", valueProviderCallback: _ => notifyBufSize);
         }
 
+        private bool ExpectResponse(FuseOpCodes opCode) => opCode switch
+        {
+            FuseOpCodes.FORGET => false,
+            FuseOpCodes.BATCH_FORGET => false,
+            FuseOpCodes.INTERRUPT => false,
+            _ => true,
+        };
+
+        private bool TrySend(byte[] data)
+        {
+            try
+            {
+                int bytesSent = 0;
+                while(bytesSent < data.Length)
+                {
+                    bytesSent += fsSocket.Send(data, bytesSent, data.Length - bytesSent, SocketFlags.None);
+                }
+                return true;
+            }
+            catch(SocketException e)
+            {
+                this.Log(LogLevel.Error, "Failed to send data on socket: {0}, message: {1}", e.ErrorCode, e.Message);
+                return false;
+            }
+        }
+
+        private bool TryReceive(byte[] data)
+        {
+            try
+            {
+                int bytesReceived = 0;
+                while(bytesReceived < data.Length)
+                {
+                    var received = fsSocket.Receive(data, bytesReceived, data.Length - bytesReceived, SocketFlags.None);
+                    if(received == 0)
+                    {
+                        this.Log(LogLevel.Error, "Socket closed ({0} bytes received of expected {1})", bytesReceived, data.Length);
+                        return false;
+                    }
+                    bytesReceived += received;
+                }
+                return true;
+            }
+            catch(SocketException e)
+            {
+                this.Log(LogLevel.Error, "Failed to receive data on socket: {0}, message: {1}", e.ErrorCode, e.Message);
+                return false;
+            }
+        }
+
         private uint queueSize;
         private Socket fsSocket;
         private uint numRequestQueues;
@@ -170,6 +238,61 @@ namespace Antmicro.Renode.Peripherals.Storage
             Tag = 0x100,
             NumRequestQueues = 0x124,
             NotifyBufSize = 0x128,
+        }
+
+        private enum FuseOpCodes
+        {
+            LOOKUP             = 1,
+            FORGET             = 2,
+            GETATTR            = 3,
+            SETATTR            = 4,
+            READLINK           = 5,
+            SYMLINK            = 6,
+            MKNOD              = 8,
+            MKDIR              = 9,
+            UNLINK             = 10,
+            RMDIR              = 11,
+            RENAME             = 12,
+            LINK               = 13,
+            OPEN               = 14,
+            READ               = 15,
+            WRITE              = 16,
+            STATFS             = 17,
+            RELEASE            = 18,
+            FSYNC              = 20,
+            SETXATTR           = 21,
+            GETXATTR           = 22,
+            LISTXATTR          = 23,
+            REMOVEXATTR        = 24,
+            FLUSH              = 25,
+            INIT               = 26,
+            OPENDIR            = 27,
+            READDIR            = 28,
+            RELEASEDIR         = 29,
+            FSYNCDIR           = 30,
+            GETLK              = 31,
+            SETLK              = 32,
+            SETLKW             = 33,
+            ACCESS             = 34,
+            CREATE             = 35,
+            INTERRUPT          = 36,
+            BMAP               = 37,
+            DESTROY            = 38,
+            IOCTL              = 39,
+            POLL               = 40,
+            NOTIFY_REPLY       = 41,
+            BATCH_FORGET       = 42,
+            FALLOCATE          = 43,
+            READDIRPLUS        = 44,
+            RENAME2            = 45,
+            LSEEK              = 46,
+            COPY_FILE_RANGE    = 47,
+            SETUPMAPPING       = 48,
+            REMOVEMAPPING      = 49,
+            SYNCFS             = 50,
+            TMPFILE            = 51,
+            STATX              = 52,
+            COPY_FILE_RANGE_64 = 53,
         }
     }
 }

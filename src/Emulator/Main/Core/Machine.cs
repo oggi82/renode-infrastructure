@@ -26,7 +26,6 @@ using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Time;
-using Antmicro.Renode.UserInterface;
 using Antmicro.Renode.Utilities;
 using Antmicro.Renode.Utilities.Collections;
 using Antmicro.Renode.Utilities.GDB;
@@ -108,9 +107,15 @@ namespace Antmicro.Renode.Core
                 localTimeSource.TimePassed -= HandleTimeProgress;
             }
 
-            // ordering below is due to the fact that the CPU can use other peripherals, e.g. Memory so it should be disposed first
-            // Mapped memory can be used as storage by other disposable peripherals which may want to read it while being disposed
-            foreach(var peripheral in GetPeripheralsOfType<IDisposable>().OrderBy(x => x is ICPU ? 0 : x is IMapped ? 2 : 1))
+            // Ordering below is due to the fact that the CPU can use other peripherals, e.g. Memory so it should be disposed first.
+            // Mapped memory and bus controllers can be used by other disposable peripherals while being disposed.
+            var toDispose = GetPeripheralsOfType<IDisposable>().OrderBy(x => x switch
+                            {
+                                ICPU => 0,
+                                IMapped or IBusController => 2,
+                                _ => 1,
+                            });
+            foreach(var peripheral in toDispose)
             {
                 this.DebugLog("Disposing {0}.", GetAnyNameOrTypeName((IPeripheral)peripheral));
                 peripheral.Dispose();
@@ -142,7 +147,6 @@ namespace Antmicro.Renode.Core
             return new ManagedThreadWrappingClockEntry(this, action, period, name, owner, stopCondition);
         }
 
-        [UiAccessible]
         public string[,] GetClockSourceInfo()
         {
             var entries = ClockSource.GetAllClockEntries();
@@ -1065,28 +1069,40 @@ namespace Antmicro.Renode.Core
                 }
             }
 
-            // Register io_executable flags for all ArrayMemory peripherals
-            foreach(var context in SystemBus.GetAllContextKeys())
+            // Register CPU access flags
+            var mappedMemoryCpus = SystemBus.GetCPUs()
+                .OfType<ICPUWithMappedMemory>()
+                .ToArray();
+
+            var memories = mappedMemoryCpus.SelectMany(cpu => SystemBus.GetRegistrationsForPeripheralType<IMemory>(cpu))
+                .DistinctBy(reg => (reg.Peripheral, reg.RegistrationPoint.Range, reg.RegistrationPoint.Initiator))
+                // Handle global registrations first, to ensure that local registrations override them correctly
+                .OrderBy(reg => reg.RegistrationPoint.Initiator is null ? -1 : 1);
+
+            foreach(var registration in memories)
             {
-                foreach(var registration in SystemBus.GetRegistrationsForPeripheralType<IExecutableIO>(context))
+                var isIoMemory = registration.Peripheral is IExecutableIO;
+                var range = registration.RegistrationPoint.Range;
+                var perCore = registration.RegistrationPoint.Initiator;
+                if(perCore is null)
                 {
-                    var range = registration.RegistrationPoint.Range;
-                    var perCore = registration.RegistrationPoint.Initiator;
-                    if(perCore == null)
+                    foreach(var cpu in mappedMemoryCpus)
                     {
-                        var cpus = SystemBus.GetCPUs().OfType<ICPUWithMappedMemory>().ToArray();
-                        foreach(var cpu in cpus)
+                        try
                         {
-                            cpu.RegisterAccessFlags(range.StartAddress, range.Size, isIoMemory: true);
+                            cpu.RegisterAccessFlags(range.StartAddress, range.Size, isIoMemory);
+                        }
+                        catch(RecoverableException e)
+                        {
+                            // It's a registration in a global context so we are fine with
+                            // ignoring a range that is outside of an address space of a particular CPU.
+                            this.DebugLog(e.Message);
                         }
                     }
-                    else
-                    {
-                        if(perCore is ICPUWithMappedMemory cpuWithMappedMemory)
-                        {
-                            cpuWithMappedMemory.RegisterAccessFlags(range.StartAddress, range.Size, isIoMemory: true);
-                        }
-                    }
+                }
+                else
+                {
+                    (perCore as ICPUWithMappedMemory)?.RegisterAccessFlags(range.StartAddress, range.Size, isIoMemory);
                 }
             }
         }
@@ -1456,12 +1472,11 @@ namespace Antmicro.Renode.Core
         {
             foreach(var peripheral in peripherals)
             {
-                foreach(var gpio in peripheral.GetGPIOs().Select(x => x.Item2))
+                foreach(var gpio in peripheral.GetGPIOs().Select(x => x.Item2).Distinct())
                 {
-                    var endpoints = gpio.Endpoints;
-                    for(var i = 0; i < endpoints.Count; ++i)
+                    foreach(var endpoint in gpio.Endpoints.ToArray())
                     {
-                        if(endpoints[i].Receiver is IConnectable<IPeripheral> connectable)
+                        if(endpoint.Receiver is IConnectable<IPeripheral> connectable)
                         {
                             connectable.DetachFrom(peripheral);
                         }
@@ -1584,18 +1599,17 @@ namespace Antmicro.Renode.Core
                 // find all peripherials' GPIOs and check which one is connected to detachedPeripherial
                 foreach(var peripheral in registeredPeripherals.Children.Select(x => x.Value).Distinct())
                 {
-                    foreach(var gpio in peripheral.GetGPIOs().Select(x => x.Item2))
+                    foreach(var gpio in peripheral.GetGPIOs().Select(x => x.Item2).Distinct())
                     {
-                        var endpoints = gpio.Endpoints;
-                        for(var i = 0; i < endpoints.Count; ++i)
+                        foreach(var endpoint in gpio.Endpoints.ToArray())
                         {
-                            if(endpoints[i].Receiver is IConnectable<IPeripheral> connectable)
+                            if(endpoint.Receiver is IConnectable<IPeripheral> connectable)
                             {
                                 connectable.DetachFrom(peripheral);
                             }
-                            else if(endpoints[i].Receiver == detachedPeripheral)
+                            else if(endpoint.Receiver == detachedPeripheral)
                             {
-                                gpio.Disconnect(endpoints[i]);
+                                gpio.Disconnect(endpoint);
                             }
                         }
                     }
@@ -1785,9 +1799,11 @@ namespace Antmicro.Renode.Core
             var firstUnbroadcastedAddressesOfSameArchCPUs = firstUnbroadcastedDirtyAddressIndex
                 .Where(pair => pair.Key.Architecture == cpu.Architecture);
 
-            // Halted CPUs are not considered here because their whole translation cache is cleared on unhalting
+            // Halted CPUs skip their unread addresses, so their whole translation cache has to be cleared.
+            // A halted CPU can still run until its pause takes effect, so request the clearing right away.
             foreach(var haltedSameArchCPU in firstUnbroadcastedAddressesOfSameArchCPUs.Select(pair => pair.Key).Where(c => c.IsHalted))
             {
+                haltedSameArchCPU.RequestTranslationCacheClearing();
                 firstUnbroadcastedDirtyAddressIndex[haltedSameArchCPU] = invalidatedAddressesByCpu[haltedSameArchCPU].Count;
             }
 

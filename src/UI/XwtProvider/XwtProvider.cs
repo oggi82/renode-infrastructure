@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2018 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 // Copyright (c) 2011-2015 Realtime Embedded
 //
 // This file is licensed under the MIT License.
@@ -10,6 +10,7 @@ using System;
 using Xwt;
 #if !GUI_DISABLED
 using Xwt.GtkBackend;
+
 // for DllMap replacement
 using System.Reflection;
 using System.IO;
@@ -75,6 +76,11 @@ namespace Antmicro.Renode.UI
                 {
                     throw new ArgumentException(string.Format("UI thread is already running: {0}", UiThreadId));
                 }
+                if(ApplicationExitRequested)
+                {
+                    // Avoid starting the application if an exit request was received before startup
+                    return;
+                }
                 UiThreadId = Thread.CurrentThread.ManagedThreadId;
             }
 
@@ -138,6 +144,7 @@ namespace Antmicro.Renode.UI
         {
             lock(internalLock)
             {
+                ApplicationExitRequested = true;
                 if(UiThreadId == -1)
                 {
                     return;
@@ -145,5 +152,7 @@ namespace Antmicro.Renode.UI
                 ApplicationExtensions.InvokeInUIThread(Application.Exit);
             }
         }
+
+        private bool ApplicationExitRequested;
     }
 }

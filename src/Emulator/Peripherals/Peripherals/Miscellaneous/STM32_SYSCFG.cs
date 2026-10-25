@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2024 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 //
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
@@ -11,13 +11,14 @@ using System.Collections.ObjectModel;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Core.Structure.Registers;
 using Antmicro.Renode.Logging;
-using Antmicro.Renode.Peripherals.Bus;
+
+#nullable enable
 
 namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
-    public sealed class STM32_SYSCFG : IDoubleWordPeripheral, INumberedGPIOOutput, IKnownSize, ILocalGPIOReceiver
+    public sealed class STM32_SYSCFG : BasicDoubleWordPeripheral, INumberedGPIOOutput, IKnownSize, ILocalGPIOReceiver
     {
-        public STM32_SYSCFG()
+        public STM32_SYSCFG(IMachine machine, STM32Series? series = null) : base(machine)
         {
             var gpios = new Dictionary<int, IGPIO>();
             for(var i = 0; i < GpioPins; ++i)
@@ -26,7 +27,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             Connections = new ReadOnlyDictionary<int, IGPIO>(gpios);
             internalReceiversCache = new Dictionary<int, InternalReceiver>();
-            registers = CreateRegisters();
+            DefineRegisters(series);
         }
 
         /* The pattern to connect IRQs in REPL would be:
@@ -46,17 +47,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             return receiver;
         }
 
-        public uint ReadDoubleWord(long offset)
-        {
-            return registers.Read(offset);
-        }
-
-        public void WriteDoubleWord(long offset, uint value)
-        {
-            registers.Write(offset, value);
-        }
-
-        public void Reset()
+        public override void Reset()
         {
             foreach(var connection in Connections.Values)
             {
@@ -69,32 +60,50 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     receiver.UpdateGPIO(pin);
                 }
             }
-            registers.Reset();
+            base.Reset();
         }
 
-        public IReadOnlyDictionary<int, IGPIO> Connections
-        {
-            get; private set;
-        }
+        public IReadOnlyDictionary<int, IGPIO> Connections { get; private set; }
 
-        public long Size
+        public long Size => 0x400;
+
+        private void DefineRegisters(STM32Series? series)
         {
-            get
+            CreateEXTIRegisters();
+
+            if(series == STM32Series.H7)
             {
-                return 0x400;
+                Registers.PowerControl.Define(this)
+                    .WithFlag(0, name: "ODEN")
+                    .WithReservedBits(1, 30);
+                Registers.PeripheralModeConfiguration.Define(this)
+                    .WithTaggedFlag("I2C1FMP", 0)
+                    .WithTaggedFlag("I2C2FMP", 1)
+                    .WithTaggedFlag("I2C3FMP", 2)
+                    .WithTaggedFlag("I2C4FMP", 3)
+                    .WithTaggedFlag("PB6FMP", 4)
+                    .WithTaggedFlag("PB7FMP", 5)
+                    .WithTaggedFlag("PB8FMP", 6)
+                    .WithTaggedFlag("PB9FMP", 7)
+                    .WithTaggedFlag("BOOSTE", 8)
+                    .WithTaggedFlag("BOOSTVDDSEL", 9)
+                    .WithReservedBits(10, 11)
+                    .WithTaggedFlags("EPIS", 21, 3)
+                    .WithTaggedFlag("PA0SO", 24)
+                    .WithTaggedFlag("PA1SO", 25)
+                    .WithTaggedFlag("PA2SO", 26)
+                    .WithTaggedFlag("PA3SO", 27)
+                    .WithReservedBits(28, 3);
             }
         }
 
-        private DoubleWordRegisterCollection CreateRegisters()
+        private void CreateEXTIRegisters()
         {
-            var map = new Dictionary<long, DoubleWordRegister>();
             for(var regNumber = 0; regNumber < 4; ++regNumber)
             {
                 var reg = new DoubleWordRegister(this, 0);
                 for(var fieldNumber = 0; fieldNumber < 4; ++fieldNumber)
                 {
-                    var rn = regNumber;
-                    var fn = fieldNumber;
                     var pinNumber = regNumber * 4 + fieldNumber;
                     extiMappings[pinNumber] = reg.DefineValueField(4 * fieldNumber, 4, name: "EXTI" + pinNumber,
                         changeCallback: (_, portNumber) =>
@@ -104,12 +113,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         }
                     );
                 }
-                map.Add((long)Registers.ExternalInterruptConfiguration1 + 4 * regNumber, reg);
+                RegistersCollection.AddRegister((long)Registers.ExternalInterruptConfiguration1 + 4 * regNumber, reg);
             }
-            return new DoubleWordRegisterCollection(this, map);
         }
 
-        private readonly DoubleWordRegisterCollection registers;
         private readonly Dictionary<int, InternalReceiver> internalReceiversCache;
 
         private readonly IValueRegisterField[] extiMappings = new IValueRegisterField[GpioPins];

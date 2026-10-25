@@ -1,0 +1,1053 @@
+//
+// Copyright (c) 2010-2026 Antmicro
+//
+// This file is licensed under the MIT License.
+// Full license text is available in 'licenses/MIT.txt'.
+//
+
+using System;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
+
+using Antmicro.Renode.Logging;
+
+#nullable enable
+
+namespace Antmicro.Renode.Peripherals.ARM_Ethos;
+
+public partial class ARM_EthosU55
+{
+    protected override TileStorage GetActivationStorage(FeatureMap map)
+    {
+        return TileStorage.Tile2x2;
+    }
+
+    protected override bool TryGetAccumulatorBits(out int accumulatorBits)
+    {
+        accumulatorBits = 32;
+        switch(commandRegisters.AccFormat)
+        {
+        case 0:
+            return true;
+        case 1:
+            accumulatorBits = 40;
+            return true;
+        case 2:
+            this.ErrorLog("Floating point accumulator format is not supported");
+            return false;
+        default:
+            this.ErrorLog("Reserved accumulator format: {0}", commandRegisters.AccFormat);
+            return false;
+        }
+    }
+
+    protected override bool TryGetRoundingMode(FeatureMap map, [NotNullWhen(true)] out RoundingMode? mode, out int doubleRounding)
+    {
+        // Always 0 on U55
+        doubleRounding = 0;
+
+        mode = DecodeRoundingMode(GetPrecision(map));
+        return mode != null;
+    }
+
+    // U55 does not use different input formats
+    protected override bool TryGetAccumulatorInputType(out AccumulatorInput accumulatorInput)
+    {
+        accumulatorInput = AccumulatorInput.Reset;
+        return true;
+    }
+
+    // Decode and validate the NPU_SET_ACTIVATION register (TRM 4.4, 0x125) for the
+    // output unit and resolve the lookup table location for LUT activations.
+    protected override bool TryPrepareActivation([NotNullWhen(true)] out FusedActivation? returnActivation)
+    {
+        returnActivation = null;
+        var register = commandRegisters.Activation;
+        var kind = register & 0xF;
+        var clipRange = (register >> 12) & 0xF;
+
+        if((register & 0xFE0) != 0)
+        {
+            this.ErrorLog("Invalid activation encoding: 0x{0:X}", register);
+            return false;
+        }
+
+        var function = ActivationKind.None;
+        var lutIndex = 0;
+        if((register & 0x10) != 0)
+        {
+            // 0x10+n selects a lookup table at address n*256 bytes in the last 2KB page
+            // of the shared buffer (n is stored in bits [3:0]).
+            if(kind > 7)
+            {
+                this.ErrorLog("Invalid lookup table index: {0}", kind);
+                return false;
+            }
+            function = ActivationKind.Lut;
+            lutIndex = kind;
+        }
+        else
+        {
+            function = kind switch
+            {
+                0 => ActivationKind.None,
+                3 => ActivationKind.Tanh,
+                4 => ActivationKind.Sigmoid,
+                _ => ActivationKind.Reserved,
+            };
+            if(function == ActivationKind.Reserved)
+            {
+                this.ErrorLog("Unsupported activation function: {0}", kind);
+                return false;
+            }
+        }
+
+        var outputByteLength = GetElementByteLength(FeatureMap.Ofm);
+        var outputSigned = IsSigned(FeatureMap.Ofm);
+
+        // The hardwired tanh/sigmoid table consumes 16-bit activations in the 1/(3*4096)
+        // format; Vela expresses 8-bit sigmoid/tanh through lookup tables instead.
+        if((function == ActivationKind.Tanh || function == ActivationKind.Sigmoid) && outputByteLength != 2)
+        {
+            this.ErrorLog("Tanh/sigmoid activation requires a 16-bit output precision");
+            return false;
+        }
+
+        // U55 Table 4-112: a forced activation range is only valid for LUTs.
+        if(function != ActivationKind.Lut && clipRange != 0)
+        {
+            this.ErrorLog("Activation clip range requires a lookup table");
+            return false;
+        }
+
+        if(clipRange != 0 && clipRange != 2 && clipRange != 3 && clipRange != 5)
+        {
+            this.ErrorLog("Invalid activation clip range: {0}", clipRange);
+            return false;
+        }
+        var (rangeSigned, rangeByteLength) = clipRange switch
+        {
+            0 => (outputSigned, outputByteLength),
+            2 => (false, 1),
+            3 => (true, 1),
+            _ => (true, 2),
+        };
+
+        var activation = new FusedActivationU55
+        {
+            Function = function,
+            InputByteLength = rangeByteLength,
+            InputSigned = rangeSigned,
+            OutputZeroPoint = GetZeroPoint(FeatureMap.Ofm, rangeSigned),
+            ClipMinimum = rangeSigned ? (long)(short)commandRegisters.ActivationMin : commandRegisters.ActivationMin,
+            ClipMaximum = rangeSigned ? (long)(short)commandRegisters.ActivationMax : commandRegisters.ActivationMax,
+        };
+        (activation.OutputMinimum, activation.OutputMaximum) = GetActivationRange(outputByteLength, outputSigned);
+        if((function == ActivationKind.Lut || rangeByteLength < 4) && activation.ClipMinimum > activation.ClipMaximum)
+        {
+            this.ErrorLog("Invalid activation clip bounds: {0} > {1}", activation.ClipMinimum, activation.ClipMaximum);
+            return false;
+        }
+        if(function != ActivationKind.Lut)
+        {
+            returnActivation = activation;
+            return true;
+        }
+
+        // The lookup index is 8 or 16-bit wide, so a 32-bit activation range
+        // cannot address the table.
+        if(rangeByteLength == 4)
+        {
+            this.ErrorLog("Lookup table with a 32-bit output requires an 8 or 16-bit activation clip range");
+            return false;
+        }
+
+        var eightBitIndex = rangeByteLength == 1;
+        if(!eightBitIndex && outputByteLength == 1)
+        {
+            this.ErrorLog("Lookup table with a 16-bit index requires a 16 or 32-bit output");
+            return false;
+        }
+        activation.EntryByteLength = eightBitIndex ? outputByteLength : 4;
+        activation.EntryCount = eightBitIndex ? 256 : 512;
+        activation.SignedEntries = eightBitIndex ? outputSigned : true;
+        activation.PreserveInterpolation = !eightBitIndex && outputByteLength == 4;
+        if(!eightBitIndex && !activation.InputSigned)
+        {
+            this.ErrorLog("Lookup table requires a signed 16-bit index");
+            return false;
+        }
+
+        var tableSpan = activation.EntryCount * activation.EntryByteLength;
+        var tableOffset = (int)(SharedBufferSizeInKilobytes * 1024 - LutAreaBytes + lutIndex * LutSlotBytes);
+        if(tableOffset + tableSpan > sharedBuffer.Length)
+        {
+            this.ErrorLog("Lookup table {0} exceeds the shared buffer lookup area", lutIndex);
+            return false;
+        }
+        activation.TableOffset = tableOffset;
+
+        (activation.LookupMinimum, activation.LookupMaximum) = GetActivationRange(rangeByteLength, rangeSigned);
+
+        returnActivation = activation;
+        return true;
+    }
+
+    // U85 TRM activation()
+    protected override long ActivationStage(long value, FusedActivation baseActivation)
+    {
+        var activation = (FusedActivationU55)baseActivation;
+        value += activation.OutputZeroPoint;
+
+        if(activation.Function == ActivationKind.Lut)
+        {
+            // Bounds apply to lookup input.
+            value = Math.Clamp(value, activation.ClipMinimum, activation.ClipMaximum);
+        }
+
+        value = ApplyActivation(activation, value);
+
+        if(activation.Function != ActivationKind.Lut && activation.InputByteLength < 4)
+        {
+            value = Math.Clamp(value, activation.ClipMinimum, activation.ClipMaximum);
+        }
+
+        return Math.Clamp(value, activation.OutputMinimum, activation.OutputMaximum);
+    }
+
+    // Read a feature map stripe, which can span up to four memory tiles
+    protected override bool TryReadFeatureMap(FeatureMap map, long width, long height, long depth, [NotNullWhen(true)] out FeatureMapTiles? tiles)
+    {
+        tiles = null;
+        var (strideX, strideY, strideC) = GetTensorStrides(map);
+
+        if(!HasValidLayout(map))
+        {
+            this.ErrorLog("{0}: uses reserved layout", map);
+            return false;
+        }
+
+        var alignment = IsNHCWB16Layout(map) ? 16 : GetElementByteLength(map);
+        if((strideY % alignment) != 0 || ((IsNHCWB16Layout(map) ? strideC : strideX) % alignment) != 0)
+        {
+            this.ErrorLog("{0} strides are not {1}-byte aligned", map, alignment);
+            return false;
+        }
+
+        var result = new FeatureMapTiles
+        {
+            Map = map,
+            Width = width,
+            Height = height,
+            Depth = depth,
+            Width0 = GetTensorDimensions(map).Width,
+            Height0 = GetTensorDimensions(map).Height,
+            Height1 = GetTileHeight1(map),
+        };
+
+        if(!IsNHCWB16Layout(map) && (width > result.Width0 || height > result.Height0))
+        {
+            this.ErrorLog("{0}: NHWC supports only tile 0 (U55 TRM 3.1.1)", map);
+            return false;
+        }
+
+        var leftWidth = Math.Min(result.Width0, width);
+        var rightWidth = Math.Max(0, width - result.Width0);
+        var tileWidths = new[] { leftWidth, rightWidth, leftWidth, rightWidth };
+        var tileHeights = new[]
+        {
+            Math.Min(result.Height0, height),
+            Math.Min(result.Height1, height),
+            Math.Max(0, height - result.Height0),
+            Math.Max(0, height - result.Height1),
+        };
+
+        for(var tile = 0; tile < 4; tile++)
+        {
+            if(tileWidths[tile] == 0 || tileHeights[tile] == 0)
+            {
+                continue;
+            }
+
+            long start, length;
+            try
+            {
+                (start, length) = GetFeatureMapBufferRange(map, tileWidths[tile], tileHeights[tile], depth);
+            }
+            catch(OverflowException)
+            {
+                this.ErrorLog("{0} tile {1} size overflow", map, tile);
+                return false;
+            }
+            if(length > MaximumFeatureMapBytes)
+            {
+                this.Log(LogLevel.Error, "{0} tile {1} is too large: {2} bytes", map, tile, length);
+                return false;
+            }
+
+            if(!TryGetBaseAddress(map, tile, out var address))
+            {
+                return false;
+            }
+            if(address % (ulong)alignment != 0)
+            {
+                this.ErrorLog("{0} tile {1} is not {2}-byte aligned", map, tile, alignment);
+                return false;
+            }
+            if(address < (ulong)-start)
+            {
+                this.ErrorLog("{0} tile {1} address range underflow", map, tile);
+                return false;
+            }
+            address -= (ulong)-start;
+            if((ulong)(length - 1) > ulong.MaxValue - address)
+            {
+                this.ErrorLog("{0} tile {1} address range overflow", map, tile);
+                return false;
+            }
+
+            result.Addresses[tile] = address;
+            result.BufferOffsets[tile] = start;
+            result.Buffers[tile] = sysbus.ReadBytes(address, (int)length);
+        }
+
+        tiles = result;
+        return true;
+    }
+
+    protected override bool WriteFeatureMap(FeatureMapTiles tiles)
+    {
+        var elementBytes = GetElementByteLength(tiles.Map);
+        if(TryWriteContiguousFeatureMap(tiles, elementBytes))
+        {
+            return true;
+        }
+        var channelsPerWrite = IsNHCWB16Layout(tiles.Map) ? 16 : tiles.Depth;
+        for(var row = 0; row < tiles.Height; row++)
+        {
+            for(var column = 0; column < tiles.Width; column++)
+            {
+                for(var channel = 0L; channel < tiles.Depth; channel += channelsPerWrite)
+                {
+                    var offset = GetFeatureMapByteOffset(tiles, row, column, channel, out var tile);
+                    // NHCWB16 writes whole 16-channel bricks, including the
+                    // padding channels of a partial final brick.
+                    var count = channelsPerWrite * elementBytes;
+                    sysbus.WriteBytes(tiles.Buffers[tile], tiles.Addresses[tile] + (ulong)offset, (int)offset, count);
+                }
+            }
+        }
+        return true;
+    }
+
+    protected override long GetFeatureMapValue(FeatureMapTiles tiles, long row, long column, long channel)
+    {
+        var offset = GetFeatureMapByteOffset(tiles, row, column, channel, out var tile);
+        var value = ReadValue(tiles.Buffers[tile], (int)offset, GetElementByteLength(tiles.Map), IsSigned(tiles.Map));
+        return value - GetZeroPoint(tiles.Map);
+    }
+
+    protected override bool WriteFeatureMapValue(FeatureMapTiles? tiles, long row, long column, long channel, long value)
+    {
+        ArgumentNullException.ThrowIfNull(tiles);
+        var offset = GetFeatureMapByteOffset(tiles, row, column, channel, out var tile);
+        WriteValue(tiles.Buffers[tile], offset, value, GetElementByteLength(tiles.Map));
+        return true;
+    }
+
+    // U85 TRM read_ifm/read_ifm2: read an IFM element including zero point subtraction.
+    protected override long[]? DecodeInputForReuseIfBeneficial(FeatureMapTiles input, double estimatedReads)
+    {
+        var elements = checked(input.Width * input.Height * input.Depth);
+        if(elements <= 0 || elements > MaximumFeatureMapBytes / sizeof(long) || estimatedReads <= elements)
+        {
+            return null;
+        }
+
+        // OPTIMIZATION: Decode each input value once instead of decoding it again for every window or output channel.
+        // Store values in row/column/channel order so later reads do not need to calculate tile addresses.
+        var values = new long[(int)elements];
+        const int channelBlockSize = 16;
+        var elementBytes = GetElementByteLength(input.Map);
+        var signed = IsSigned(input.Map);
+        var zeroPoint = GetZeroPoint(input.Map);
+        for(var row = 0; row < input.Height; row++)
+        {
+            for(var column = 0; column < input.Width; column++)
+            {
+                // OPTIMIZATION: Channels within each 16-lane brick are contiguous in both NHWC and NHCWB16. Resolve tiles/addresses once per block.
+                // Keep tails within their brick and precision/zero-point setup outside the loop.
+                var valueIndex = (int)((row * input.Width + column) * input.Depth);
+                for(var channel = 0; channel < input.Depth; channel += channelBlockSize)
+                {
+                    var count = (int)Math.Min(channelBlockSize, input.Depth - channel);
+                    var offset = GetFeatureMapByteOffset(input, row, column, channel, out var tile);
+                    var bytes = input.Buffers[tile];
+                    for(var lane = 0; lane < count; lane++)
+                    {
+                        values[valueIndex + channel + lane] = ReadValue(bytes, (int)(offset + lane * elementBytes), elementBytes, signed) - zeroPoint;
+                    }
+                }
+            }
+        }
+        return values;
+    }
+
+    protected override bool ValidateConvolutionOperationRegisters(bool weightsIfm2)
+    {
+        return ValidateOperationRegisters(elementwise: false);
+    }
+
+    // U55 TRM Table 4-112: the NPU_SET_IFM_PAD_* parameter is the pad value itself, 0-127 for top/left and 0-128 for bottom/right.
+    protected override (int Top, int Left, int Bottom, int Right) GetIfmPadding()
+    {
+        var padTop = (int)commandRegisters.IfmPadTop;
+        var padLeft = (int)commandRegisters.IfmPadLeft;
+        var padBottom = (int)commandRegisters.IfmPadBottom;
+        var padRight = (int)commandRegisters.IfmPadRight;
+
+        if(padTop > 127 || padLeft > 127 || padBottom > 128 || padRight > 128)
+        {
+            this.WarningLog("IFM padding out of range (top {0}, left {1}, bottom {2}, right {3}). Clamping to the U55 limits of 127 top/left and 128 bottom/right", padTop, padLeft, padBottom, padRight);
+        }
+        return (Math.Min(padTop, 127), Math.Min(padLeft, 127), Math.Min(padBottom, 128), Math.Min(padRight, 128));
+    }
+
+    // Adapted from:
+    // https://github.com/tensorflow/tflite-micro/blob/7b49bf8dd673394808938aae9a255323d2573a02/tensorflow/lite/micro/kernels/internal/reference/integer_ops/tanh.h#L95
+    private static long EvaluateTanh(long value)
+    {
+        var interpolation = InterpolateLookupTable(value, 8, 0xFFFF << 8);
+        return value >= 0
+            ? (interpolation - (1 << 23) + 128) >> 8
+            : (-interpolation + (1 << 23) + 127) >> 8;
+    }
+
+    // Adapted from:
+    // https://github.com/tensorflow/tflite-micro/blob/7b49bf8dd673394808938aae9a255323d2573a02/tensorflow/lite/micro/kernels/internal/reference/integer_ops/logistic.h#L100
+    private static long EvaluateSigmoid(long value)
+    {
+        var interpolation = InterpolateLookupTable(value, 9, 0x7FFF << 10);
+        return value >= 0
+            ? (interpolation + 512) >> 10
+            : ((1 << 25) - interpolation + 511) >> 10;
+    }
+
+    private static long InterpolateLookupTable(long value, int fractionBits, long limit)
+    {
+        var magnitude = Math.Abs(value);
+        var index = magnitude >> fractionBits;
+        return index >= SigmoidTable.Length - 1 ? limit
+            : (SigmoidTable[index] << fractionBits)
+                + (magnitude & ((1 << fractionBits) - 1)) * (SigmoidTable[index + 1] - SigmoidTable[index]);
+    }
+
+    private static RoundingMode? DecodeRoundingMode(ushort precision)
+    {
+        var mode = (precision >> 14) & 0b11;
+        return mode switch
+        {
+            0 => RoundingMode.DoubleSymmetric,
+            1 => RoundingMode.TruncateToZero,
+            2 => RoundingMode.Natural,
+            _ => null,
+        };
+    }
+
+    private bool HasValidLayout(FeatureMap map)
+    {
+        // Layout encodings 0 (NHWC) and 1 (NHCWB16) are valid, bit 7 selects a reserved encoding.
+        return (GetPrecision(map) & (1 << 7)) == 0;
+    }
+
+    private (long Start, long Length) GetFeatureMapBufferRange(FeatureMap map, long width, long height, long depth)
+    {
+        // Strides are signed (U55 Table 4-113). Include both ends of each axis,
+        // including the padding channels of the final NHCWB16 brick.
+        var rowOffset = GetTensorAddress(map, height - 1, 0, 0);
+        var columnOffset = GetTensorAddress(map, 0, width - 1, 0);
+        var paddedDepth = IsNHCWB16Layout(map) ? (depth + 15) / 16 * 16 : depth;
+        var channelOffset = GetTensorAddress(map, 0, 0, paddedDepth - 1);
+        var minimumChannelOffset = Math.Min(0, channelOffset);
+        var maximumChannelOffset = Math.Max(0, channelOffset);
+        if(IsNHCWB16Layout(map) && paddedDepth > 16)
+        {
+            var lastBrickStart = paddedDepth - 16;
+            foreach(var channel in new[] { 15L, lastBrickStart, lastBrickStart + 15 })
+            {
+                channelOffset = GetTensorAddress(map, 0, 0, channel);
+                minimumChannelOffset = Math.Min(minimumChannelOffset, channelOffset);
+                maximumChannelOffset = Math.Max(maximumChannelOffset, channelOffset);
+            }
+        }
+
+        var start = checked(Math.Min(0, rowOffset) + Math.Min(0, columnOffset) + minimumChannelOffset);
+        var end = checked(Math.Max(0, rowOffset) + Math.Max(0, columnOffset) + maximumChannelOffset + GetElementByteLength(map));
+        return (start, checked(end - start));
+    }
+
+    private long GetFeatureMapByteOffset(FeatureMapTiles tiles, long row, long column, long channel, out int tileNumber)
+    {
+        var (tile, tileRow, tileColumn) = tiles.GetTileCoordinates(row, column);
+        tileNumber = tile;
+        if(tiles.Buffers[tile] == null)
+        {
+            throw new InvalidOperationException($"Access to unused {tiles.Map} tile {tile}");
+        }
+        return GetTensorAddress(tiles.Map, tileRow, tileColumn, channel) - tiles.BufferOffsets[tile];
+    }
+
+    private bool TryWriteContiguousFeatureMap(FeatureMapTiles tiles, int elementBytes)
+    {
+        if(tiles.Buffers[0] == null || tiles.Buffers[1] != null || tiles.Buffers[2] != null || tiles.Buffers[3] != null || tiles.BufferOffsets[0] != 0)
+        {
+            return false;
+        }
+
+        var pixelBytes = tiles.Depth * elementBytes;
+        var rowBytes = tiles.Width * pixelBytes;
+        var buffer = tiles.Buffers[0];
+        if(buffer.LongLength != tiles.Height * rowBytes)
+        {
+            return false;
+        }
+
+        var (strideX, strideY, strideC) = GetTensorStrides(tiles.Map);
+        if(IsNHCWB16Layout(tiles.Map))
+        {
+            // A partial final brick introduces padding.
+            if(tiles.Depth % 16 != 0 || (tiles.Depth > 16 && strideC != tiles.Width * 16 * elementBytes))
+            {
+                return false;
+            }
+        }
+        else if(tiles.Width > 1 && strideX != pixelBytes) // Next pixel must start immediately after the previous one.
+        {
+            return false;
+        }
+
+        // Next row must start immediately after the previous row.
+        if(tiles.Height > 1 && strideY != rowBytes)
+        {
+            return false;
+        }
+
+        // OPTIMIZATION: Dense RAM outputs already use physical layout; flush once instead of once per pixel/brick.
+        this.DebugLog("Writing contiguous {0} feature map: {1} bytes", tiles.Map, buffer.Length);
+        sysbus.WriteBytes(buffer, tiles.Addresses[0]);
+        return true;
+    }
+
+    // Validate the buffer and scheduling registers.
+    private bool ValidateOperationRegisters(bool elementwise, bool useIfm2 = false)
+    {
+        var ifmIbEnd = commandRegisters.IfmIbEnd;
+        var ifm2IbStart = commandRegisters.Ifm2IbStart;
+        var abStart = commandRegisters.AbStart;
+        // 128/256-MAC configurations always reserve the last 2KB, even
+        // without a LUT (U55 Table 4-144).
+        var bufferEnd = sharedBuffer.Length / 1024 - 2;
+
+        if(((ifmIbEnd | (useIfm2 ? ifm2IbStart : 0) | abStart) & 1) != 0)
+        {
+            this.ErrorLog("Shared buffer boundaries must be multiples of 2KB: IFM_IB_END={0}, IFM2_IB_START={1}, AB_START={2}",
+                ifmIbEnd, ifm2IbStart, abStart);
+            return false;
+        }
+
+        if(ifmIbEnd <= 2 || ifmIbEnd > abStart || abStart > bufferEnd
+            || (elementwise && abStart != bufferEnd)
+            || (useIfm2 && (ifm2IbStart <= 2 || ifm2IbStart >= ifmIbEnd)))
+        {
+            this.ErrorLog("Invalid shared buffer layout: IFM2_IB_START={0}, IFM_IB_END={1}, AB_START={2}, SB_SIZE={3}KB",
+                ifm2IbStart, ifmIbEnd, abStart, sharedBuffer.Length / 1024);
+            return false;
+        }
+
+        // U55 is a single core NPU, so no parallel mode other than 0 exists.
+        if(commandRegisters.ParallelMode != 0)
+        {
+            this.ErrorLog("U55 is a single-core NPU, unsupported parallel mode: {0}", commandRegisters.ParallelMode);
+            return false;
+        }
+
+        if(commandRegisters.Blockdep > 3)
+        {
+            this.ErrorLog("Invalid block dependency offset: {0}", commandRegisters.Blockdep);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ValidateElementwisePrecisions(ElementwiseMode mode, bool isUnary)
+    {
+        var (ifmSigned, ifmByteLength) = DecodeActivationType(commandRegisters.IfmPrecision, isOfm: false);
+        var (ofmSigned, ofmByteLength) = DecodeActivationType(commandRegisters.OfmPrecision, isOfm: true);
+        if(ifmByteLength == 0 || ofmByteLength == 0
+            || (!ifmSigned && ifmByteLength != 1) || (!ofmSigned && ofmByteLength != 1))
+        {
+            this.ErrorLog("Invalid elementwise precision: IFM=0x{0:X4}, OFM=0x{1:X4}",
+                commandRegisters.IfmPrecision, commandRegisters.OfmPrecision);
+            return false;
+        }
+
+        if(!isUnary)
+        {
+            var (ifm2Signed, ifm2ByteLength) = DecodeActivationType(commandRegisters.Ifm2Precision, isOfm: false);
+            if(ifm2ByteLength == 0 || ifm2Signed != ifmSigned || ifm2ByteLength != ifmByteLength)
+            {
+                this.ErrorLog("IFM2 precision 0x{0:X4} must match IFM precision 0x{1:X4}",
+                    commandRegisters.Ifm2Precision, commandRegisters.IfmPrecision);
+                return false;
+            }
+        }
+
+        if(!DecodeRoundingMode(commandRegisters.OfmPrecision).HasValue)
+        {
+            this.ErrorLog("Reserved elementwise rounding mode");
+            return false;
+        }
+
+        switch(mode)
+        {
+        // Table 4-126: Min, Max, LReLU and ABS require the IFM and OFM to be
+        // the same 8 or 16-bit type.
+        case ElementwiseMode.Min:
+        case ElementwiseMode.Max:
+        case ElementwiseMode.LeakyRelu:
+        case ElementwiseMode.Abs:
+            if(ifmByteLength > 2 || ifmSigned != ofmSigned || ifmByteLength != ofmByteLength)
+            {
+                this.ErrorLog("{0} requires matching 8 or 16-bit IFM and OFM types", mode);
+                return false;
+            }
+            break;
+        // Table 4-126: CLZ and SHL are int32 to int32 only.
+        case ElementwiseMode.Clz:
+        case ElementwiseMode.Shl:
+            if(!ifmSigned || ifmByteLength != 4 || !ofmSigned || ofmByteLength != 4)
+            {
+                this.ErrorLog("{0} requires an int32 IFM and an int32 OFM", mode);
+                return false;
+            }
+            break;
+        // Table 4-126: SHR is int32 to int8, uint8 or int32.
+        case ElementwiseMode.Shr:
+            if(!ifmSigned || ifmByteLength != 4
+                || (ofmByteLength != 1 && (ofmByteLength != 4 || !ofmSigned)))
+            {
+                this.ErrorLog("SHR requires an int32 IFM and an int8, uint8 or int32 OFM");
+                return false;
+            }
+            break;
+        }
+
+        if((commandRegisters.OfmPrecision & 0x100) == 0
+            && mode != ElementwiseMode.Min && mode != ElementwiseMode.Max
+            && mode != ElementwiseMode.Clz && mode != ElementwiseMode.Shr && mode != ElementwiseMode.Shl)
+        {
+            this.ErrorLog("Elementwise operations require global output scaling");
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ValidateZeroPoint(FeatureMap map, int byteLength, bool signed)
+    {
+        var value = GetZeroPoint(map, signed);
+        var (minimum, maximum) = GetActivationRange(byteLength, signed);
+        // U55 Table 4-112: 32-bit inputs and activation ranges require zero.
+        if(value < minimum || value > maximum || (byteLength == 4 && value != 0))
+        {
+            this.ErrorLog("Invalid {0} zero point: {1}", map, value);
+            return false;
+        }
+        return true;
+    }
+
+    private bool ExecuteElementwise(ushort parameter, [NotNullWhen(true)] out FeatureMapTiles? output)
+    {
+        output = null;
+
+        // U85 TRM NPU_OP_ELEMENTWISE
+        if(parameter > (ushort)ElementwiseMode.Shl)
+        {
+            this.Log(LogLevel.Error, "Unsupported elementwise mode: {0}", parameter);
+            return false;
+        }
+
+        var mode = (ElementwiseMode)parameter;
+        var isUnary = mode == ElementwiseMode.Abs || mode == ElementwiseMode.LeakyRelu || mode == ElementwiseMode.Clz;
+        var broadcast = commandRegisters.Ifm2Broadcast;
+        var useScalar = (broadcast & 0x80) != 0;
+        var reversedOperands = (broadcast & 0x40) != 0;
+        var useIfm2 = !(isUnary || useScalar);
+
+        if(!TryGetIfmUpscale(out var upscale))
+        {
+            return false;
+        }
+        if(upscale != IfmUpscaleMode.None)
+        {
+            this.ErrorLog("Elementwise operations do not support IFM upscale");
+            return false;
+        }
+        if(!ValidateOperationRegisters(elementwise: true, useIfm2: useIfm2) || !TryGetAccumulatorBits(out _))
+        {
+            return false;
+        }
+        if(!ValidateElementwisePrecisions(mode, isUnary))
+        {
+            return false;
+        }
+        // Table 4-126: a scalar constant is not supported for a 32-bit IFM.
+        if(!isUnary && useScalar && GetElementByteLength(FeatureMap.Ifm2) == 4)
+        {
+            this.ErrorLog("IFM2 scalar broadcast is not supported for a 32-bit IFM");
+            return false;
+        }
+        if(!TryPrepareActivation(out var activationBase))
+        {
+            return false;
+        }
+        var activation = (FusedActivationU55)activationBase;
+        var inputByteLength = GetElementByteLength(FeatureMap.Ifm);
+        if(!ValidateZeroPoint(FeatureMap.Ifm, inputByteLength, IsSigned(FeatureMap.Ifm))
+            || (!isUnary && !ValidateZeroPoint(FeatureMap.Ifm2, inputByteLength, IsSigned(FeatureMap.Ifm2)))
+            || !ValidateZeroPoint(FeatureMap.Ofm, activation.InputByteLength, activation.InputSigned))
+        {
+            return false;
+        }
+        var scalar = 0L;
+        if(!isUnary && useScalar)
+        {
+            scalar = IsSigned(FeatureMap.Ifm2) ? (long)(short)commandRegisters.Ifm2Scalar : commandRegisters.Ifm2Scalar;
+            var (minimum, maximum) = GetActivationRange(inputByteLength, IsSigned(FeatureMap.Ifm2));
+            if(scalar < minimum || scalar > maximum)
+            {
+                this.ErrorLog("Invalid IFM2 scalar: {0}", scalar);
+                return false;
+            }
+            // NPU_SET_IFM2_SCALAR is encoded with IFM2_ZERO_POINT (U55 Table 4-112).
+            scalar -= GetZeroPoint(FeatureMap.Ifm2);
+        }
+        // Scaling depends on the activation precision before a widening LUT.
+        var is32Bit = inputByteLength == 4 || activation.InputByteLength == 4;
+        if((mode == ElementwiseMode.Add || mode == ElementwiseMode.Sub) && !is32Bit
+            && (((commandRegisters.IfmPrecision >> 8) & 3) == 3 || ((commandRegisters.IfmPrecision >> 14) & 1) != 0))
+        {
+            this.ErrorLog("Reserved ADD/SUB input scaling or rounding mode");
+            return false;
+        }
+
+        // Elementwise operations map input elements 1:1 onto output
+        // elements, so the IFM stripe matches the OFM stripe.
+        var ofmDimensions = GetOfmStripeDimensions();
+        var ifmDimensions = GetTensorDimensions(FeatureMap.Ifm);
+        if(ofmDimensions != ifmDimensions)
+        {
+            this.ErrorLog($"IFM dimensions ({ifmDimensions}) don't match OFM dimensions ({ofmDimensions})");
+        }
+
+        var (outputWidth, outputHeight, outputDepth) = ofmDimensions;
+        if(!TryReadFeatureMap(FeatureMap.Ifm, outputWidth, outputHeight, outputDepth, out var input))
+        {
+            return false;
+        }
+
+        FeatureMapTiles? input2 = null;
+        if(useIfm2)
+        {
+            var width2 = (broadcast & 0b010) != 0 ? 1 : outputWidth;
+            var height2 = (broadcast & 0b001) != 0 ? 1 : outputHeight;
+            var depth2 = (broadcast & 0b100) != 0 ? 1 : outputDepth;
+            if(!TryReadFeatureMap(FeatureMap.Ifm2, width2, height2, depth2, out input2))
+            {
+                return false;
+            }
+        }
+
+        RoundingMode? inputRoundingMode = null;
+        RoundingMode? outputRoundingMode = null;
+
+        if(mode == ElementwiseMode.Add || mode == ElementwiseMode.Sub)
+        {
+            if(!TryGetRoundingMode(FeatureMap.Ifm, out inputRoundingMode, out _))
+            {
+                this.ErrorLog("Reserved IFM rounding mode");
+                return false;
+            }
+        }
+        if(mode == ElementwiseMode.Shr)
+        {
+            if(!TryGetRoundingMode(FeatureMap.Ofm, out outputRoundingMode, out _))
+            {
+                this.ErrorLog("Reserved OFM rounding mode");
+                return false;
+            }
+        }
+
+        // Preserve memory between strided output elements and in channel padding.
+        if(!TryReadFeatureMap(FeatureMap.Ofm, outputWidth, outputHeight, outputDepth, out output))
+        {
+            return false;
+        }
+        this.NoisyLog(
+            $"Elementwise {mode}: " +
+            $"input={outputWidth}x{outputHeight}x{outputDepth}, " +
+            $"output={outputWidth}x{outputHeight}x{outputDepth}, " +
+            $"precision={commandRegisters.IfmPrecision}/{commandRegisters.OfmPrecision}, " +
+            $"broadcast=0x{broadcast:X2}, scalar={useScalar}, " +
+            $"activation=0x{commandRegisters.Activation:X}"
+        );
+
+        for(var oY = 0; oY < outputHeight; oY++)
+        {
+            for(var oX = 0; oX < outputWidth; oX++)
+            {
+                for(var oD = 0; oD < outputDepth; oD++)
+                {
+                    var operandA = GetFeatureMapValue(input, oY, oX, oD);
+                    var operandB = 0L;
+                    if(!isUnary)
+                    {
+                        if(useScalar)
+                        {
+                            operandB = scalar;
+                        }
+                        else
+                        {
+                            var row2 = (broadcast & 0b001) != 0 ? 0 : oY;
+                            var column2 = (broadcast & 0b010) != 0 ? 0 : oX;
+                            var channel2 = (broadcast & 0b100) != 0 ? 0 : oD;
+                            operandB = GetFeatureMapValue(input2!, row2, column2, channel2);
+                        }
+                        if(reversedOperands)
+                        {
+                            (operandA, operandB) = (operandB, operandA);
+                        }
+                    }
+
+                    var rescaleMode = is32Bit ? RescaleMode.ShiftOnly : RescaleMode.Normal;
+                    long result;
+                    switch(mode)
+                    {
+                    case ElementwiseMode.Mul:
+                        // TOSA truncates the product to 32 bits, but the U55 saturates.
+                        result = operandA * operandB;
+                        break;
+                    case ElementwiseMode.Add:
+                        result = is32Bit ? operandA + operandB : ScaleAddSubOperands(operandA, operandB, 1, inputRoundingMode!.Value);
+                        break;
+                    case ElementwiseMode.Sub:
+                        result = is32Bit ? operandA - operandB : ScaleAddSubOperands(operandA, operandB, -1, inputRoundingMode!.Value);
+                        break;
+                    case ElementwiseMode.Min:
+                        result = Math.Min(operandA, operandB);
+                        rescaleMode = RescaleMode.None;
+                        break;
+                    case ElementwiseMode.Max:
+                        result = Math.Max(operandA, operandB);
+                        rescaleMode = RescaleMode.None;
+                        break;
+                    case ElementwiseMode.LeakyRelu:
+                        result = operandA;
+                        if(result >= 0)
+                        {
+                            rescaleMode = RescaleMode.None;
+                        }
+                        break;
+                    case ElementwiseMode.Abs:
+                        result = Math.Abs(operandA);
+                        break;
+                    case ElementwiseMode.Clz:
+                        result = BitOperations.LeadingZeroCount(unchecked((uint)operandA));
+                        rescaleMode = RescaleMode.None;
+                        break;
+                    case ElementwiseMode.Shr:
+                        // U55 permits only int32 inputs here, so scale_a/scale_b are identities.
+                        result = RoundedShiftRight(operandA, (int)(operandB & 31), outputRoundingMode!.Value);
+                        rescaleMode = RescaleMode.None;
+                        break;
+                    case ElementwiseMode.Shl:
+                        // Apply the 32-bit activation mask after shifting (U85 TRM NPU_OP_ELEMENTWISE).
+                        result = unchecked((int)operandA << (int)(operandB & 31));
+                        rescaleMode = RescaleMode.None;
+                        break;
+                    default:
+                        throw new UnreachableException();
+                    }
+                    if(!TryRescale(result, rescaleMode, out var outputValue, saturateToInt32: true))
+                    {
+                        return false;
+                    }
+
+                    outputValue = ActivationStage(outputValue, activation);
+                    WriteFeatureMapValue(output, oY, oX, oD, outputValue);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private long ApplyActivation(FusedActivationU55 activation, long value)
+    {
+        switch(activation.Function)
+        {
+        case ActivationKind.Tanh:
+            return EvaluateTanh(value);
+        case ActivationKind.Sigmoid:
+            return EvaluateSigmoid(value);
+        case ActivationKind.Lut:
+            return LookupActivationTable(activation, value);
+        default:
+            return value;
+        }
+    }
+
+    private long LookupActivationTable(FusedActivationU55 activation, long index)
+    {
+        index = Math.Clamp(index, activation.LookupMinimum, activation.LookupMaximum);
+
+        if(activation.EntryCount == 512)
+        {
+            var entry = ReadValue(sharedBuffer, activation.TableOffset + (int)((index - short.MinValue) >> 7) * 4, 4, signed: false);
+            var tableBase = (short)entry;
+            var tableSlope = (short)(entry >> 16);
+            var fraction = index & 0x7F;
+            var interpolation = tableBase * 128L + tableSlope * fraction;
+            // TOSA TABLE (int16 -> int32) retains all seven fractional bits.
+            // The int16 output mode rounds and truncates the interpolation (U85 TRM 3.6.7).
+            return activation.PreserveInterpolation ? interpolation : unchecked((short)((interpolation + 64) >> 7));
+        }
+
+        var entryOffset = activation.TableOffset + (int)(index - (activation.InputSigned ? -128 : 0)) * activation.EntryByteLength;
+        return ReadValue(sharedBuffer, entryOffset, activation.EntryByteLength, activation.SignedEntries);
+    }
+
+    private long ScaleAddSubOperands(long operandA, long operandB, int sign, RoundingMode inputRoundingMode)
+    {
+        // Adapted from Vela's advanced_elementwise_add_sub_scale
+        var scaleMode = (commandRegisters.IfmPrecision >> 8) & 0b11;
+        var inputFixedShift = GetElementByteLength(FeatureMap.Ifm) == 1 ? 19 : 14;
+
+        switch(scaleMode)
+        {
+        case 0: // 16-bit OPA/OPB scales, the shift is ignored.
+            return checked(operandA * commandRegisters.OpaScale + sign * operandB * commandRegisters.OpbScale);
+        case 1: // 32-bit OPA scale applied to operand A, fixed shift for operand B.
+            operandA = Math.Clamp(RoundedShiftRight(checked(operandA * commandRegisters.OpaScale), commandRegisters.OpaScaleShift, inputRoundingMode), int.MinValue, int.MaxValue);
+            operandB <<= inputFixedShift;
+            break;
+        case 2: // 32-bit OPA scale applied to operand B, fixed shift for operand A.
+            operandA <<= inputFixedShift;
+            operandB = Math.Clamp(RoundedShiftRight(checked(operandB * commandRegisters.OpaScale), commandRegisters.OpaScaleShift, inputRoundingMode), int.MinValue, int.MaxValue);
+            break;
+        default:
+            throw new InvalidOperationException($"Invalid IFM scale mode: {scaleMode}");
+        }
+        return checked(operandA + sign * operandB);
+    }
+
+    private bool ValidateParameter(bool result, string errorMessage)
+    {
+        if(!result)
+        {
+            this.ErrorLog("Parameters set for CONV operation are invalid: {0}", errorMessage);
+        }
+        return result;
+    }
+
+    private const long MaximumFeatureMapBytes = 0x1000000;
+
+    // The activation lookup tables occupy the last 2KB page of the shared buffer,
+    // split into 8 slots of 256 bytes.
+    private const int LutAreaBytes = 2048;
+    private const int LutSlotBytes = 256;
+
+    private class FusedActivationU55 : FusedActivation
+    {
+        public ActivationKind Function;
+        public int InputByteLength;
+        public bool InputSigned;
+
+        // Final OFM precision bounds, applied after the activation function.
+        public long OutputMinimum;
+        public long OutputMaximum;
+        // Lookup index clipping applied before the table lookup (ACTIVATION[15:12]).
+        public long LookupMinimum;
+        public long LookupMaximum;
+        // Lookup table geometry within the shared buffer lookup area.
+        public int TableOffset;
+        public int EntryByteLength;
+        public int EntryCount;
+        public bool SignedEntries;
+        public bool PreserveInterpolation;
+    }
+
+    // Table of sigmoid(i/24) at 0.16 format (Q16), shared by sigmoid and tanh
+    // hardwired activations of the output unit.
+    private static readonly ushort[] SigmoidTable =
+    {
+        32768, 33451, 34133, 34813, 35493, 36169, 36843, 37513,
+        38180, 38841, 39498, 40149, 40794, 41432, 42064, 42688,
+        43304, 43912, 44511, 45102, 45683, 46255, 46817, 47369,
+        47911, 48443, 48964, 49475, 49975, 50464, 50942, 51409,
+        51865, 52311, 52745, 53169, 53581, 53983, 54374, 54755,
+        55125, 55485, 55834, 56174, 56503, 56823, 57133, 57433,
+        57724, 58007, 58280, 58544, 58800, 59048, 59288, 59519,
+        59743, 59959, 60168, 60370, 60565, 60753, 60935, 61110,
+        61279, 61441, 61599, 61750, 61896, 62036, 62172, 62302,
+        62428, 62549, 62666, 62778, 62886, 62990, 63090, 63186,
+        63279, 63368, 63454, 63536, 63615, 63691, 63765, 63835,
+        63903, 63968, 64030, 64090, 64148, 64204, 64257, 64308,
+        64357, 64405, 64450, 64494, 64536, 64576, 64614, 64652,
+        64687, 64721, 64754, 64786, 64816, 64845, 64873, 64900,
+        64926, 64950, 64974, 64997, 65019, 65039, 65060, 65079,
+        65097, 65115, 65132, 65149, 65164, 65179, 65194, 65208,
+        65221, 65234, 65246, 65258, 65269, 65280, 65291, 65301,
+        65310, 65319, 65328, 65337, 65345, 65352, 65360, 65367,
+        65374, 65381, 65387, 65393, 65399, 65404, 65410, 65415,
+        65420, 65425, 65429, 65433, 65438, 65442, 65445, 65449,
+        65453, 65456, 65459, 65462, 65465, 65468, 65471, 65474,
+        65476, 65479, 65481, 65483, 65485, 65488, 65489, 65491,
+        65493, 65495, 65497, 65498, 65500, 65501, 65503, 65504,
+        65505, 65507, 65508, 65509, 65510, 65511, 65512, 65513,
+        65514, 65515, 65516, 65517, 65517, 65518, 65519, 65520,
+        65520, 65521, 65522, 65522, 65523, 65523, 65524, 65524,
+        65525, 65525, 65526, 65526, 65526, 65527, 65527, 65528,
+        65528, 65528, 65529, 65529, 65529, 65529, 65530, 65530,
+        65530, 65530, 65531, 65531, 65531, 65531, 65531, 65532,
+        65532, 65532, 65532, 65532, 65532, 65533, 65533, 65533,
+        65533, 65533, 65533, 65533, 65533, 65534, 65534, 65534,
+        65534, 65534, 65534, 65534, 65534, 65534, 65534, 65535,
+    };
+
+    // NPU_OP_ELEMENTWISE modes (U55 Table 4-112).
+    private enum ElementwiseMode
+    {
+        Mul = 0,
+        Add = 1,
+        Sub = 2,
+        Min = 3,
+        Max = 4,
+        LeakyRelu = 5, // LReLU
+        Abs = 6,
+        Clz = 7,
+        Shr = 8,
+        Shl = 9,
+    }
+
+    private enum ActivationKind
+    {
+        None,
+        Tanh,
+        Sigmoid,
+        Lut,
+        Reserved,
+    }
+}

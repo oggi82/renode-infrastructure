@@ -12,17 +12,21 @@ using System.Reflection;
 using Antmicro.Renode.Connectors;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Core.Structure;
+using Antmicro.Renode.Peripherals;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.GPIOPort;
 using Antmicro.Renode.UnitTests.Mocks;
 
 using NUnit.Framework;
+
+#nullable enable
 
 namespace Antmicro.Renode.UnitTests
 {
     [TestFixture]
     public class GPIODetachingTests
     {
-        IMachine machine;
+        IMachine machine = null!;
 
         [SetUp]
         public void SetUp()
@@ -46,6 +50,36 @@ namespace Antmicro.Renode.UnitTests
 
             //assert
             Assert.AreEqual(1, connections.Count);
+        }
+
+        [Test]
+        public void ShouldDiscoverNamedGPIOCollectionProperty()
+        {
+            var sender = new PeripheralWithIRQCollection();
+            Assert.IsTrue(sender.HasGPIO());
+            var output = sender.GetGPIOs().Single();
+            Assert.AreEqual("IRQs[1]", output.Item1);
+            Assert.AreSame(sender.IRQs[1], output.Item2);
+        }
+
+        [Test]
+        public void ShouldDetachNamedCollectionIRQsWhenUnregisteringEitherEnd()
+        {
+            var sender = new SiFive_GPIO(machine);
+            var receiver = new MockReceiver();
+            var otherReceiver = new MockReceiver();
+            machine.SystemBus.Register(sender, new BusPointRegistration(0x1000));
+            machine.SystemBus.Register(receiver, new BusRangeRegistration(0x0, 0x10));
+            machine.SystemBus.Register(otherReceiver, new BusRangeRegistration(0x10, 0x10));
+            sender.IRQs[2].Connect(receiver, 0);
+            sender.IRQs[2].Connect(receiver, 1);
+            sender.IRQs[2].Connect(otherReceiver, 0);
+
+            machine.UnregisterFromParent(receiver);
+            Assert.AreSame(otherReceiver, sender.IRQs[2].Endpoints.Single().Receiver);
+
+            machine.UnregisterFromParent(sender);
+            Assert.IsEmpty(sender.IRQs[2].Endpoints);
         }
 
         [Test]
@@ -316,7 +350,16 @@ namespace Antmicro.Renode.UnitTests
         {
             var bindingFlags = BindingFlags.Instance | BindingFlags.NonPublic;
             var field = type.GetField(fieldname, bindingFlags);
-            return field.GetValue(instance);
+            return field?.GetValue(instance) ?? throw new AssertionException($"Expected a value for {type.Name}.{fieldname}.");
+        }
+
+        private class PeripheralWithIRQCollection : IPeripheral
+        {
+            public void Reset()
+            {
+            }
+
+            public GPIO?[] IRQs { get; } = new[] { null, new GPIO() };
         }
     }
 }

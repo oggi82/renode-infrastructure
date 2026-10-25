@@ -36,13 +36,15 @@ namespace Antmicro.Renode.UserInterface.Commands
             writer.WriteLine();
             writer.WriteLine("Usage:");
             writer.WriteLine($"{Name}               - print tree of peripherals");
-            writer.WriteLine($"{Name} export [path] - export registered peripherals to file");
+            writer.WriteLine($"{Name} name_filter   - print tree of peripherals having a name matching name_filter");
+            writer.WriteLine($"{Name} <range>       - print tree of peripherals whose address is in provided range");
+            writer.WriteLine($"{Name} export @path  - export registered peripherals to file");
         }
 
         [Runnable]
         public void Run(ICommandInteraction writer)
         {
-            PeripheralNode root = CreateTree(writer);
+            var root = CreateTree(writer);
 
             if(root != null)
             {
@@ -74,7 +76,7 @@ namespace Antmicro.Renode.UserInterface.Commands
 
         private void RunExport(ICommandInteraction writer, WriteFilePath path)
         {
-            PeripheralNode root = CreateTree(writer);
+            var root = CreateTree(writer);
 
             if(root == null)
             {
@@ -191,7 +193,7 @@ namespace Antmicro.Renode.UserInterface.Commands
 
             public void ExportTree(StreamWriter writer)
             {
-                PeripheralJson root = SerializeJson();
+                var root = SerializeJson();
                 Object document = new
                 {
                     Header = "Peripheral Map 1.0",
@@ -280,7 +282,7 @@ namespace Antmicro.Renode.UserInterface.Commands
 
             private PeripheralJson SerializeJson()
             {
-                PeripheralJson node = new PeripheralJson();
+                var node = new PeripheralJson();
                 node.Name = PeripheralEntry.Type.Name;
                 node.Alias = PeripheralEntry.Name;
 

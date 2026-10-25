@@ -45,20 +45,42 @@ namespace Antmicro.Renode
             actionsOnMainThread.CompleteAdding();
         }
 
-        public static void Exit()
+        public static void RegisterCleanUp(Action handler)
         {
+            if(handler == null)
+            {
+                return;
+            }
+
             lock(exitLock)
             {
                 if(exitEvent.IsSet)
                 {
+                    // The cleanup callback is registered after
+                    // emulator exited, so execute its callback immediately
+                    handler();
                     return;
                 }
-                var beforeExit = BeforeExit;
-                if(beforeExit != null)
+
+                CleanUp += handler;
+            }
+        }
+
+        public static void Exit()
+        {
+            // Don't wait for an exit already in progress.
+            // We don't use the exitEvent because it has to be checked inside a lock, historically leading to deadlocks on UI quitting.
+            if(Interlocked.Exchange(ref exiting, 1) == 1)
+            {
+                return;
+            }
+            lock(exitLock)
+            {
+                if(CleanUp != null)
                 {
                     try
                     {
-                        beforeExit();
+                        CleanUp();
                     }
                     catch(RecoverableException)
                     {
@@ -150,8 +172,6 @@ namespace Antmicro.Renode
 
         private static readonly BlockingCollection<Action> actionsOnMainThread = new BlockingCollection<Action>();
 
-        public static event Action BeforeExit;
-
         public static event Action EnableGUI;
 
         public static event Action DisableGUI;
@@ -159,6 +179,10 @@ namespace Antmicro.Renode
         private static IUserInterfaceProvider userInterfaceProvider;
         private static readonly object exitLock;
         private static readonly ManualResetEventSlim exitEvent = new ManualResetEventSlim();
+        private static int exiting;
+
+        private static event Action CleanUp;
+
         private static bool disposed;
     }
 }

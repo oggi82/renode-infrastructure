@@ -50,6 +50,11 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public void MapMemory(IMappedSegment segment)
         {
+            if(!(segment.MappedAccess == MappedAccess.All || segment.MappedAccess == MappedAccess.KeepPrevious))
+            {
+                throw new RecoverableException($"Read-only and write-only mapping is not implemented for {nameof(KVMCPU)}");
+            }
+
             if(segment.StartingOffset > bitness.GetMaxAddress() || segment.StartingOffset + (segment.Size - 1) > bitness.GetMaxAddress())
             {
                 throw new RecoverableException($"Could not map memory segment: {segment.GetRange()} is not within addressable memory space");
@@ -146,8 +151,11 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public void RegisterAccessFlags(ulong startAddress, ulong size, bool isIoMemory = false)
         {
-            // all ArrayMemory is set as executable by default
-            throw new ConstructionException($"Use of ArrayMemory with {nameof(KVMCPU)} core is not supported: Execution via IO accesses is not implemented");
+            if(isIoMemory)
+            {
+                // all ArrayMemory is set as executable by default
+                throw new ConstructionException($"Use of ArrayMemory with {nameof(KVMCPU)} core is not supported: Execution via IO accesses is not implemented");
+            }
         }
 
         public void SetPageAccessViaIo(ulong address)
@@ -292,10 +300,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             KvmDispose();
             TimeHandle.Dispose();
             binder.Dispose();
-            if(!EmulationManager.DisableEmulationFilesCleanup)
-            {
-                File.Delete(libraryFile);
-            }
+            File.Delete(libraryFile);
         }
 
         protected override void RequestPause()

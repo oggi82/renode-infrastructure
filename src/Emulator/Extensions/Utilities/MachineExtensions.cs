@@ -7,6 +7,7 @@
 //
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -79,14 +80,14 @@ namespace Antmicro.Renode.Utilities
             byte[] disabledValue = Encoding.ASCII.GetBytes("disabled");
             foreach(var deviceName in disabledNodeNames)
             {
-                TreeNode node = fdt.Root.Descendants.FirstOrDefault(x => x.Name == deviceName);
+                var node = fdt.Root.Descendants.FirstOrDefault(x => x.Name == deviceName);
                 if(node == null)
                 {
                     throw new RecoverableException(String.Format("Device {0} not found.", deviceName));
                 }
                 else
                 {
-                    Property statusProperty = node.Properties.FirstOrDefault(x => x.Name == "status");
+                    var statusProperty = node.Properties.FirstOrDefault(x => x.Name == "status");
                     if(statusProperty != null)
                     {
                         node.Properties.Remove(statusProperty);
@@ -107,11 +108,13 @@ namespace Antmicro.Renode.Utilities
 
         public static Dictionary<PeripheralTreeEntry, IEnumerable<IRegistrationPoint>> GetPeripheralsWithAllRegistrationPoints(this IMachine machine)
         {
+            var comparer = StringComparer.Create(CultureInfo.InvariantCulture, CompareOptions.NumericOrdering);
+
             var result = new Dictionary<PeripheralTreeEntry, IEnumerable<IRegistrationPoint>>();
 
             var peripheralEntries = machine.GetRegisteredPeripherals().ToArray();
             var sysbusEntry = peripheralEntries.First(x => x.Name == Machine.SystemBusName).Peripheral;
-            foreach(var entryList in peripheralEntries.OrderBy(x => x.Name).GroupBy(x => x.Peripheral))
+            foreach(var entryList in peripheralEntries.OrderBy(x => x.Name, comparer).GroupBy(x => x.Peripheral))
             {
                 var uniqueEntryList = entryList.DistinctBy(x => x.RegistrationPoint).ToArray();
                 var entry = uniqueEntryList.FirstOrDefault();

@@ -58,8 +58,7 @@ namespace Antmicro.Renode.UserInterface
                         MachineChanged?.Invoke(null);
                     }
                 };
-
-                monitorContext = new MonitorContext(startingCurrentDirectory, oldOrigin);
+                MonitorContext = new MonitorContext(startingCurrentDirectory, oldOrigin);
             };
 
             EmulationManager.Instance.EmulationChanged += handleEmulationChange;
@@ -101,7 +100,7 @@ namespace Antmicro.Renode.UserInterface
         public bool SetPeripheralMacro(IPeripheral peripheral, string macroName, string contents, IMachine machine = null) =>
             MonitorContext.SetPeripheralMacro(peripheral, macroName, contents, machine);
 
-        public bool Parse(string cmd, ICommandInteraction writer = null)
+        public bool Parse(string cmd, ICommandInteraction writer = null, bool isInteractive = false)
         {
             writer = writer ?? Interaction;
 
@@ -137,6 +136,10 @@ namespace Antmicro.Renode.UserInterface
 
             if(string.IsNullOrWhiteSpace(cmd))
             {
+                if(isInteractive && RepeatLastCommand && TokensOfLastExecutedCommand != null)
+                {
+                    return ExecuteCommand(TokensOfLastExecutedCommand, writer);
+                }
                 return true;
             }
             var tokens = Tokenize(cmd, writer);
@@ -163,7 +166,7 @@ namespace Antmicro.Renode.UserInterface
             var tokens = tokensToParse.ToList();
             foreach(var token in tokens)
             {
-                Token resultToken = token;
+                var resultToken = token;
                 if(token is CommentToken)
                 {
                     continue;
@@ -181,39 +184,14 @@ namespace Antmicro.Renode.UserInterface
                 var pathToken = token as PathToken;
                 if(pathToken != null)
                 {
-                    string fileName;
-                    if(PathHelpers.TryGetFilenameFromAvailablePaths(pathToken.Value, MonitorContext.MonitorPath.PathElements, out fileName))
+                    if(PathHelpers.TryGetFilenameFromAvailablePaths(pathToken.Path, MonitorContext.MonitorPath.PathElements, out var fileName))
                     {
                         resultToken = new PathToken("@" + fileName);
                     }
                     else
                     {
-                        Uri uri;
-                        string filename;
-                        string fname = pathToken.Value;
-                        try
-                        {
-                            uri = new Uri(fname);
-                            if(uri.IsFile)
-                            {
-                                throw new UriFormatException();
-                            }
-                            var success = Emulation.FileFetcher.TryFetchFromUri(uri, out filename);
-                            if(!success)
-                            {
-                                writer.WriteError("Failed to download {0}, see log for details.".FormatWith(fname));
-                                filename = null;
-                                if(breakOnException)
-                                {
-                                    return false;
-                                }
-                            }
-                            resultToken = new PathToken("@" + filename);
-                        }
-                        catch(UriFormatException)
-                        {
-                            //Not a proper uri, so probably a nonexisting local path
-                        }
+                        pathToken.Update(EmulationManager.Instance.CurrentEmulation.FileFetcher);
+                        resultToken = pathToken;
                     }
                 }
 
@@ -426,8 +404,18 @@ namespace Antmicro.Renode.UserInterface
 
         public ICommandInteraction HandleCommand(string cmd, ICommandInteraction ci)
         {
-            Parse(cmd, ci);
+            Parse(cmd, ci, isInteractive: true);
             return ci;
+        }
+
+        public void RegisterUICommandHandler(Action<string, IDictionary<string, object>> handler)
+        {
+            uiCommandHandler = handler;
+        }
+
+        public void HandleUICommand(string action, IDictionary<string, object> arguments)
+        {
+            uiCommandHandler?.Invoke(action, arguments);
         }
 
         public string[] SuggestionNeeded(string cmd)
@@ -511,11 +499,10 @@ namespace Antmicro.Renode.UserInterface
                 }
                 else
                 {
-                    if(monitorContext.CurrentMachine != value.CurrentMachine)
+                    if(monitorContext?.CurrentMachine != value.CurrentMachine)
                     {
                         MachineChanged?.Invoke(value.MachineName);
                     }
-
                     monitorContext = value;
                 }
             }
@@ -524,6 +511,9 @@ namespace Antmicro.Renode.UserInterface
         public DeviceHandlingHelpers DeviceHelpers => deviceHandlingHelpers;
 
         public string PreservableName => "Monitor";
+
+        public bool RepeatLastCommand { get; set; }
+            = ConfigurationManager.Instance.Get<bool>(Monitor.ConfigurationSection, "repeat-last-by-default", false);
 
         public event Action<string> MachineChanged;
 
@@ -617,6 +607,7 @@ namespace Antmicro.Renode.UserInterface
                     return true;
                 }
                 (Commands.OfType<SetCommand>().First()).Run(writer, variableToExpand, com[2]);
+                SaveTokens(com);
                 return true;
             }
             var command = com[0] as LiteralToken;
@@ -630,7 +621,9 @@ namespace Antmicro.Renode.UserInterface
             var commandHandler = Commands.FirstOrDefault(x => x.Name == command.Value);
             if(commandHandler != null)
             {
-                return RunCommand(writer, commandHandler, com.Skip(1).ToList());
+                var result = RunCommand(writer, commandHandler, com.Skip(1).ToList());
+                SaveTokensIfOk(com, result);
+                return result;
             }
             else if(MonitorContext.IsNameAvailable(command.Value))
             {
@@ -646,14 +639,18 @@ namespace Antmicro.Renode.UserInterface
                 {
                     if(item.AlternativeNames != null && item.AlternativeNames.Contains(command.Value))
                     {
-                        return RunCommand(writer, item, com.Skip(1).ToList());
+                        var result = RunCommand(writer, item, com.Skip(1).ToList());
+                        SaveTokensIfOk(com, result);
+                        return result;
                     }
                 }
 
                 if(MonitorContext.TryExpandVariable(new VariableToken(string.Format("${0}", com[0].OriginalValue)), MonitorContext.Aliases, out var cmd))
                 {
                     var aliasedCommand = Tokenize(cmd.GetObjectValue().ToString(), writer).Tokens;
-                    return ParseTokens(aliasedCommand.Concat(com.Skip(1)), writer);
+                    var result = ParseTokens(aliasedCommand.Concat(com.Skip(1)), writer);
+                    SaveTokensIfOk(com, result);
+                    return result;
                 }
 
                 if(!pythonRunner.ExecuteBuiltinCommand(MonitorContext.ExpandVariables(com).ToArray(), writer))
@@ -662,6 +659,7 @@ namespace Antmicro.Renode.UserInterface
                     return false;
                 }
             }
+            SaveTokens(com);
             return true;
         }
 
@@ -860,6 +858,7 @@ namespace Antmicro.Renode.UserInterface
             Commands.Add(new ExecuteCommand(this, "runMacro", "MACRO", x => MonitorContext.ExpandVariable(x, MonitorContext.Macros), () => MonitorContext.Macros.Keys));
             Commands.Add(new MachCommand(this, () => Machine, x => Machine = x));
             Commands.Add(new ResdCommand(this));
+            Commands.Add(new UICommand(this));
             Commands.Add(new VerboseCommand(this, x => MonitorContext.VerboseMode = x));
             Commands.Add(new SetAndRevertAfterCommand(this));
             Commands.Add(new PrintEnvironmentCommand(this));
@@ -1061,6 +1060,24 @@ namespace Antmicro.Renode.UserInterface
             }
         }
 
+        private void SaveTokens(Token[] com)
+        {
+            if(!RepeatLastCommand)
+            {
+                return;
+            }
+            TokensOfLastExecutedCommand = com;
+        }
+
+        private void SaveTokensIfOk(Token[] tokens, bool result)
+        {
+            if(!result)
+            {
+                return;
+            }
+            SaveTokens(tokens);
+        }
+
         private HashSet<Command> Commands { get; set; }
 
         private Emulation Emulation
@@ -1076,6 +1093,9 @@ namespace Antmicro.Renode.UserInterface
         private string stringEaterValue = "";
         private int stringEaterMode = 0;
 
+        private Token[] TokensOfLastExecutedCommand = null;
+
+        private Action<string, IDictionary<string, object>> uiCommandHandler;
         private MonitorContext monitorContext;
         private readonly ThreadLocal<MonitorContext> monitorContextOverride = new ThreadLocal<MonitorContext>();
 
