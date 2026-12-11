@@ -156,9 +156,18 @@ namespace Antmicro.Renode.Peripherals.UART
 
         protected override bool IsReceiveEnabled => CurrentMode == ModeAsc;
 
+        // The receive is scheduled after the base class has released its UART lock. Scheduling takes the clock source lock,
+        // while the scheduled reception takes the UART lock with the clock source lock held: scheduling under the UART lock
+        // (from CharWritten) is a lock order inversion that deadlocks when a reception is due at the same moment.
+        public override void WriteChar(byte value)
+        {
+            base.WriteChar(value);
+            ScheduleAscReceive();
+        }
+
         protected override void CharWritten()
         {
-            ScheduleAscReceive();
+            // intentionally left blank, see WriteChar
         }
 
         protected override void QueueEmptied()
@@ -168,13 +177,16 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private void ResetState()
         {
-            generation++;
+            lock(ascLock)
+            {
+                generation++;
+                ascRxScheduled = false;
+            }
             tdv = false;
             tbufData = 0;
             tbufWritten = false;
             triggerEvent = false;
             ascTxBusy = false;
-            ascRxScheduled = false;
             txFifo.Clear();
             rxFifo.Clear();
             receiveBuffer.Clear();
@@ -1025,22 +1037,31 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private void ScheduleAscReceive()
         {
-            if(ascRxScheduled)
+            int current;
+            lock(ascLock)
             {
-                return;
+                if(ascRxScheduled)
+                {
+                    return;
+                }
+                ascRxScheduled = true;
+                current = generation;
             }
-            ascRxScheduled = true;
-            var current = generation;
+            // ascLock is not held here: the clock source lock must not be taken while holding it
             machine.ScheduleAction(TimeInterval.FromSeconds(AscFrameSeconds()), _ => AscReceptionDone(current), name: "XMC4XXX_USIC receive");
         }
 
         private void AscReceptionDone(int expectedGeneration)
         {
-            if(expectedGeneration != generation)
+            lock(ascLock)
             {
-                return;
+                if(expectedGeneration != generation)
+                {
+                    return;
+                }
+                // cleared before the queue is read, so a character written meanwhile schedules a new reception
+                ascRxScheduled = false;
             }
-            ascRxScheduled = false;
             if(!TryGetCharacter(out var character))
             {
                 return;
@@ -1075,6 +1096,8 @@ namespace Antmicro.Renode.Peripherals.UART
         private bool triggerEvent;
         private bool ascTxBusy;
         private bool ascRxScheduled;
+        // guards generation and ascRxScheduled; never held while calling into the clock source
+        private readonly object ascLock = new object();
         private uint psr;
         private uint trbsr;
         private bool transmitBufferTrigger;
