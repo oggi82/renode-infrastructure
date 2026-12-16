@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2025 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 //
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
@@ -37,13 +37,13 @@ namespace Antmicro.Renode.UnitTests
             arrayMemorySource = new ArrayMemory(MemorySize);
             arrayMemoryDestination = new ArrayMemory(MemorySize);
 
-            sysbus = machine.SystemBus;
+            sysbus = machine.GetPeripheralsOfType<IBusController>().Single();
             sysbus.Register(mappedMemorySource, new BusPointRegistration(MappedMemorySourceStartAddress));
             sysbus.Register(mappedMemoryDestination, new BusPointRegistration(MappedMemoryDestinationStartAddress));
             sysbus.Register(arrayMemorySource, new BusPointRegistration(ArrayMemorySourceStartAddress));
             sysbus.Register(arrayMemoryDestination, new BusPointRegistration(ArrayMemoryDestinationStartAddress));
 
-            dmaEngine = new DmaEngine(sysbus);
+            dmaEngine = new DmaEngine(() => sysbus);
         }
 
         [Test]

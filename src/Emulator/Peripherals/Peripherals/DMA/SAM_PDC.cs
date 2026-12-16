@@ -17,7 +17,7 @@ using Antmicro.Renode.Utilities;
 
 namespace Antmicro.Renode.Peripherals.DMA
 {
-    public interface ISamPdcPeripheral : IProvidesRegisterCollection<DoubleWordRegisterCollection>, IBusPeripheral
+    public interface ISamPdcPeripheral : IProvidesRegisterCollection<DoubleWordRegisterCollection>, IHasBusController
     {
         TransferType DmaReadAccessWidth { get; }
 
@@ -68,7 +68,7 @@ namespace Antmicro.Renode.Peripherals.DMA
             this.receiverEnabled = receiverEnabled;
             this.transmitterEnabled = transmitterEnabled;
             FlagsChanged = flagsChangedCallback;
-            engine = new DmaEngine(machine.GetSystemBus(parent));
+            engine = new DmaEngine(parent);
             receiverBuffer = new List<byte>();
             DefineRegisters(registersOffset);
             Reset();

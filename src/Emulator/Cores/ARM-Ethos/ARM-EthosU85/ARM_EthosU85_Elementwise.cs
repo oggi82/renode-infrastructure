@@ -61,6 +61,10 @@ public partial class ARM_EthosU85
         }
         var useIfm2 = !(isUnary || ifm2Scalar);
 
+        if(!AddOperationToChain(useIfm: true, useIfm2, append: true))
+        {
+            return false;
+        }
         if(!TryGetIfmUpscale(out var upscale))
         {
             return false;
@@ -278,6 +282,19 @@ public partial class ARM_EthosU85
             value = scalar;
             return true;
         }
+        if(IsChained(tiles.Map))
+        {
+            // U85 TRM 3.6.5 read_ifm/read_ifm2: a chained input comes from its FIFO in y, x, c order,
+            // so the coordinates are not used.
+            var region = tiles.Map == FeatureMap.Ifm ? commandRegisters.IfmRegion : commandRegisters.Ifm2Region;
+            if(!TryReadChainingFifo(region, out var raw))
+            {
+                value = 0;
+                return false;
+            }
+            value = raw - GetZeroPoint(tiles.Map);
+            return true;
+        }
         value = GetFeatureMapValue(tiles, BroadcastIndex(broadcast, row, 0x1), BroadcastIndex(broadcast, column, 0x2), BroadcastIndex(broadcast, channel, 0x4));
         return true;
     }
@@ -400,30 +417,25 @@ public partial class ARM_EthosU85
             this.ErrorLog("Reserved {0} activation format: 0x{1:X4}", map, precision);
             return false;
         }
-        var storage = (precision >> 14) & 0b11;
-        if(storage == (int)TileStorage.Chained)
-        {
-            this.ErrorLog("Chained {0} storage is not implemented", map);
-            return false;
-        }
-        if(scalar && storage != (int)TileStorage.None)
+        var storage = GetActivationStorage(precision);
+        if(scalar && storage != TileStorage.None)
         {
             this.ErrorLog("Scalar {0} requires disabled activation storage", map);
             return false;
         }
-        if(map != FeatureMap.Ofm && !scalar && storage == (int)TileStorage.None)
+        if(map != FeatureMap.Ofm && !scalar && storage == TileStorage.None)
         {
             this.ErrorLog("{0} has no activation storage", map);
             return false;
         }
         if(map == FeatureMap.Ofm)
         {
-            if(((precision >> 9) & 0b11) != 0)
+            if(GetOfmActivationReverse(precision) != ActivationReverse.None)
             {
                 this.ErrorLog("OFM reverse is not supported for elementwise operations");
                 return false;
             }
-            if(((precision >> 11) & 0b111) != 0)
+            if(GetOfmActivationTranspose(precision) != ActivationTranspose.HWC)
             {
                 this.ErrorLog("OFM transpose is not supported for elementwise operations");
                 return false;

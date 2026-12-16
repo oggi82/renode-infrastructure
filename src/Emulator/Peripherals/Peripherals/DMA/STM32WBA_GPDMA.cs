@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2024 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 //
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
@@ -17,12 +17,11 @@ using Antmicro.Renode.Peripherals.Bus;
 
 namespace Antmicro.Renode.Peripherals.DMA
 {
-    public class STM32WBA55_GPDMA : IDoubleWordPeripheral, IKnownSize, IGPIOReceiver, INumberedGPIOOutput
+    public class STM32WBA55_GPDMA : BasicBusPeripheral, IDoubleWordPeripheral, IKnownSize, IGPIOReceiver, INumberedGPIOOutput
     {
-        public STM32WBA55_GPDMA(IMachine machine, int numberOfChannels)
+        public STM32WBA55_GPDMA(IMachine machine, int numberOfChannels) : base(machine)
         {
-            this.machine = machine;
-            engine = new DmaEngine(machine.GetSystemBus(this));
+            engine = new DmaEngine(this);
             channels = new Channel[numberOfChannels];
             var innerConnections = new Dictionary<int, IGPIO>();
 
@@ -48,7 +47,7 @@ namespace Antmicro.Renode.Peripherals.DMA
             registers = new DoubleWordRegisterCollection(this, registerMap);
         }
 
-        public void Reset()
+        public override void Reset()
         {
             registers.Reset();
             foreach(var channel in channels)
@@ -118,7 +117,6 @@ namespace Antmicro.Renode.Peripherals.DMA
             return channel != null;
         }
 
-        private readonly IMachine machine;
         private readonly DmaEngine engine;
         private readonly DoubleWordRegisterCollection registers;
         private readonly Channel[] channels;

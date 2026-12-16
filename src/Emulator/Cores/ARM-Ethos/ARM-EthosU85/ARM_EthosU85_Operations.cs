@@ -232,7 +232,7 @@ public partial class ARM_EthosU85
         }
 
         var (signed, byteLength) = GetElementType(map);
-        var bytes = sysbus.ReadBytes(address, byteLength);
+        var bytes = BusController.ReadBytes(address, byteLength);
         return ReadValue(bytes, 0, byteLength, signed) - GetZeroPoint(map);
     }
 
@@ -245,14 +245,29 @@ public partial class ARM_EthosU85
         {
             conditionResultFlag.Value = (value & 1) != 0;
         }
-        var storage = (GetPrecision(FeatureMap.Ofm) >> 14) & 0b11;
-        if(storage == (int)TileStorage.None)
+
+        var precision = GetPrecision(FeatureMap.Ofm);
+        var storage = GetActivationStorage(precision);
+        var reverse = GetOfmActivationReverse(precision);
+        var transpose = GetOfmActivationTranspose(precision);
+        var (signed, byteLength) = GetElementType(FeatureMap.Ofm);
+
+        if(storage == TileStorage.Chained)
+        {
+            if(reverse != ActivationReverse.None || transpose != ActivationTranspose.HWC)
+            {
+                this.ErrorLog("A chained OFM cannot be reversed or transposed");
+                return false;
+            }
+            return TryWriteChainingFifo(commandRegisters.OfmRegion, TruncateToActivationType(value, byteLength, signed));
+        }
+
+        if(storage == TileStorage.None)
         {
             return true;
         }
 
         // Reverse coordinates before selecting the output tile.
-        var reverse = (ActivationReverse)((GetPrecision(FeatureMap.Ofm) >> 9) & 0b11);
         var (width, height, depth) = GetOfmStripeDimensions();
         switch(reverse)
         {
@@ -268,7 +283,7 @@ public partial class ARM_EthosU85
         }
 
         // TODO: Implement transposition of output
-        if(((GetPrecision(FeatureMap.Ofm) >> 11) & 0b111) > 0)
+        if(transpose != ActivationTranspose.HWC)
         {
             this.ErrorLog("Transposition of output is not supported");
             return false;
@@ -279,10 +294,9 @@ public partial class ARM_EthosU85
             return false;
         }
 
-        var byteLength = GetElementByteLength(FeatureMap.Ofm);
         var bytes = new byte[byteLength];
         WriteValue(bytes, 0, value, byteLength);
-        sysbus.WriteBytes(bytes, address);
+        BusController.WriteBytes(bytes, address);
         return true;
     }
 
@@ -300,13 +314,15 @@ public partial class ARM_EthosU85
                 return false;
             }
 
-            if(!CheckConvolution(BitHelper.GetValue(GetPrecision(FeatureMap.Ifm2), 14, 2) != (int)TileStorage.Chained, "Chained IFM2 storage is not supported for OP_CONV"))
+            if(!CheckConvolution(!IsChained(FeatureMap.Ifm2),
+                "IFM2 weights cannot come from a chaining FIFO: a convolution can start a chain but not read one"))
             {
                 return false;
             }
         }
 
-        if(!CheckConvolution(BitHelper.GetValue(GetPrecision(FeatureMap.Ifm), 14, 2) != (int)TileStorage.Chained, "Chained IFM storage is not supported for OP_CONV"))
+        if(!CheckConvolution(!IsChained(FeatureMap.Ifm),
+            "the IFM cannot be chained: convolutions can start a chain but not read one"))
         {
             return false;
         }
@@ -339,6 +355,18 @@ public partial class ARM_EthosU85
     private TileStorage GetActivationStorage(ushort precision)
     {
         return (TileStorage)((precision >> 14) & 0b11);
+    }
+
+    // NPU_SET_OFM_PRECISION: activation_transpose [13:11].
+    private ActivationTranspose GetOfmActivationTranspose(ushort precision)
+    {
+        return (ActivationTranspose)((precision >> 11) & 0b111);
+    }
+
+    // NPU_SET_OFM_PRECISION: activation_reverse [10:9].
+    private ActivationReverse GetOfmActivationReverse(ushort precision)
+    {
+        return (ActivationReverse)((precision >> 9) & 0b11);
     }
 
     // U85 TRM read_ifm asserts.
@@ -556,7 +584,7 @@ public partial class ARM_EthosU85
         }
 
         var (signed, byteLength) = GetElementType(map);
-        var bytes = sysbus.ReadBytes(address, byteLength);
+        var bytes = BusController.ReadBytes(address, byteLength);
         value = ReadValue(bytes, 0, byteLength, signed) - GetZeroPoint(map);
         return true;
     }
@@ -565,7 +593,7 @@ public partial class ARM_EthosU85
     {
         var precision = commandRegisters.OfmPrecision;
         var storage = GetActivationStorage(precision);
-        var reverse = (ActivationReverse)((precision >> 9) & 0b11);
+        var reverse = GetOfmActivationReverse(precision);
         if(storage == TileStorage.None || reverse != ActivationReverse.C)
         {
             return true;
@@ -675,6 +703,16 @@ public partial class ARM_EthosU85
         H,
         W,
         C,
+    }
+
+    private enum ActivationTranspose
+    {
+        HWC = 0,
+        WHC = 1,
+        HCW = 2,
+        WCH = 3,
+        CHW = 6,
+        CWH = 7,
     }
 
     private enum ActivationKind

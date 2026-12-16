@@ -108,7 +108,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 var emulation = EmulationManager.Instance.CurrentEmulation;
                 if(!emulation.IsStarted)
                 {
-                    var emulationCPUs = emulation.Machines.SelectMany(x => x.SystemBus.GetCPUs());
+                    var emulationCPUs = emulation.Machines.SelectMany(x => x.GetPeripheralsOfType<ICPU>());
                     var continuousCPUs = emulationCPUs.Where(x => x.ExecutionMode == ExecutionMode.Continuous);
                     if(continuousCPUs.Any())
                     {
@@ -327,6 +327,8 @@ namespace Antmicro.Renode.Peripherals.CPU
             protected set => skipInstructions = value;
         }
 
+        public IMachine Machine => machine;
+
         public string Model { get; }
 
         public ulong ElapsedCycles { get; private set; }
@@ -335,7 +337,9 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public IEnumerable<ICluster<BaseCPU>> Clusters { get; } = new List<ICluster<BaseCPU>>(0);
 
-        public IBusController Bus => machine.SystemBus;
+        // `BusController` is used in most places now and it can be used for ICPUs too (see `IHasBusController`).
+        // `Bus` is kept internally for CPUs, though, to prevent breaking all the `cpu.Bus` in out-of-the-tree peripherals and scripts.
+        public IBusController Bus => machine.GetSystemBus(this);
 
         public Endianess Endianness { get; }
 
@@ -711,7 +715,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                                     var emulation = EmulationManager.Instance.CurrentEmulation;
                                     var timeSource = (TimeSourceBase)TimeHandle.TimeSource;
                                     var steppingCpus = emulation.Machines
-                                        .SelectMany(x => x.SystemBus.GetCPUs())
+                                        .SelectMany(x => x.GetPeripheralsOfType<ICPU>())
                                         .Where(cpu => cpu.ExecutionMode == ExecutionMode.SingleStep && cpu != this);
                                     if(stepResult == Synchronizer.StepResult.Granted && TimeHandle.FinishedTimeInterval)
                                     {
@@ -877,7 +881,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
                         result = ExecuteInstructions(toExecute, out var executed);
                         this.Trace($"CPU executed {executed} instructions and returned {result}");
-                        machine.Profiler?.Log(new InstructionEntry(machine.SystemBus.GetCPUSlot(this), ExecutedInstructions));
+                        machine.Profiler?.Log(new InstructionEntry(Bus.GetCPUSlot(this), ExecutedInstructions));
                         ReportProgress(executed);
                     }
                     if(ExecutionFinished(result))
@@ -1037,7 +1041,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         private void SetPCFromEntryPoint(ulong entryPoint)
         {
-            var what = machine.SystemBus.WhatIsAt(entryPoint, this);
+            var what = Bus.WhatIsAt(entryPoint, this);
             if(what != null)
             {
                 if(((what.Peripheral as IMemory) == null) && ((what.Peripheral as Redirector) != null))

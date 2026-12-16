@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2025 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 // Copyright (c) 2011-2015 Realtime Embedded
 //
 // This file is licensed under the MIT License.
@@ -165,7 +165,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             if(ConnectedMIC != null)
             {
-                if(machine.SystemBus.TryGetCurrentCPU(out var cpu))
+                if(machine.TryGetCurrentCPU(out var cpu))
                 {
                     return ConnectedMIC.CPUGetInterrupt((int)cpu.MultiprocessingId);
                 }
@@ -182,7 +182,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             if(ConnectedMIC != null)
             {
-                if(machine.SystemBus.TryGetCurrentCPU(out var cpu))
+                if(machine.TryGetCurrentCPU(out var cpu))
                 {
                     ConnectedMIC.CPUAckInterrupt((int)cpu.MultiprocessingId, interruptNumber);
                 }
@@ -210,7 +210,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             if(!cpuIdinitialized)
             {
-                int cpuid = machine.SystemBus.GetCPUSlot(this);
+                int cpuid = machine.GetSystemBus(this).GetCPUSlot(this);
                 // Only update ASR17 for slave cores 1-15
                 if(cpuid > 0 && cpuid < 16)
                 {

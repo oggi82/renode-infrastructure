@@ -28,7 +28,7 @@ public partial class ARM_EthosU55
             return false;
         }
 
-        var encodedBuffer = sysbus.ReadBytes(address, (int)length);
+        var encodedBuffer = BusController.ReadBytes(address, (int)length);
         // OPTIMIZATION: Reuse decoded weights after checking bytes in memory and every register used by tensor layout.
         // Input/output dimensions do not affect weight stream format.
         var key = new WeightCacheKey(address, length, isDepthwise, commandRegisters.KernelHeightM1,
@@ -97,7 +97,7 @@ public partial class ARM_EthosU55
         var inputBlockDepth = (isPartkernel || inputBitDepth == 16) ? 16 : 32;
 
         const int inputMicroblockDepth = 8;
-        const int outputMicroblockDepth = 8; // Always 8 for macs 128 and 256
+        var outputMicroblockDepth = (int)configs.OutputMicroblockDepth;
 
         var weightStreamIndex = 0;
 

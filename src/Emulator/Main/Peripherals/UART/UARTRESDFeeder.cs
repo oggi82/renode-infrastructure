@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2025 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 //
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
@@ -24,10 +24,11 @@ namespace Antmicro.Renode.Peripherals.UART
         /// <summary>
         /// Creates a model instance and registers it in the machine's peripheral tree.
         /// </summary>
-        public static void CreateUARTRESDFeeder(this IMachine machine, string name)
+        public static void CreateUARTRESDFeeder(this IMachine machine, string name, string busControllerName = Machine.SystemBusName)
         {
+            var busController = machine.GetBusControllerByName(busControllerName);
             var feeder = new UARTRESDFeeder(machine);
-            machine.RegisterAsAChildOf(machine.SystemBus, feeder, NullRegistrationPoint.Instance);
+            machine.RegisterAsAChildOf(busController, feeder, NullRegistrationPoint.Instance);
             machine.SetLocalName(feeder, name);
         }
     }
@@ -44,7 +45,7 @@ namespace Antmicro.Renode.Peripherals.UART
         /// </summary>
         public UARTRESDFeeder(IMachine machine) : base(machine)
         {
-            this.machine = machine;
+            // Intentionally left blank.
         }
 
         /// <summary>
@@ -150,7 +151,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 samples = null;
             }
 
-            machine.ScheduleAction(sample.Key, _ => WriteSample(sample.Value));
+            Machine.ScheduleAction(sample.Key, _ => WriteSample(sample.Value));
             return true;
         }
 
@@ -320,8 +321,6 @@ namespace Antmicro.Renode.Peripherals.UART
         private FeedingMode mode;
         private RESDStream<BinaryDataSample> dataStream;
         private IEnumerator<KeyValuePair<TimeInterval, BinaryDataSample>> samples;
-
-        private readonly IMachine machine;
 
         public enum FeedingMode
         {

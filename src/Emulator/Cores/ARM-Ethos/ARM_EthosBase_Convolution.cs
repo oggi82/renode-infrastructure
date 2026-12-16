@@ -94,6 +94,17 @@ public partial class ARM_EthosBase
             return false;
         }
 
+        if(!TryGetAccumulatorInputType(out var accumulatorInput))
+        {
+            return false;
+        }
+
+        var useIfm2 = weightsIfm2 || accumulatorInput == AccumulatorInput.Ifm2;
+        if(!AddOperationToChain(useIfm: true, useIfm2, append: false))
+        {
+            return false;
+        }
+
         if(!TryPrepareActivation(out var activation))
         {
             this.ErrorLog("Activation {0} is invalid", CommonRegisters.Activation);
@@ -171,16 +182,17 @@ public partial class ARM_EthosBase
 
         Span<int> channelWeights = default;
 
-        for(var oC = 0; oC < outputDepth; oC++)
+        for(var oY = 0; oY < outputHeight; oY++)
         {
-            if(!weightsIfm2)
+            for(var oX = 0; oX < outputWidth; oX++)
             {
-                channelWeights = weights.AsSpan(oC * weightsPerOutputChannel, weightsPerOutputChannel);
-            }
-            for(var oY = 0; oY < outputHeight; oY++)
-            {
-                for(var oX = 0; oX < outputWidth; oX++)
+                for(var oC = 0; oC < outputDepth; oC++)
                 {
+                    if(!weightsIfm2)
+                    {
+                        channelWeights = weights.AsSpan(oC * weightsPerOutputChannel, weightsPerOutputChannel);
+                    }
+
                     long accumulator = 0; // U85 TODO: Implement different ways of initializing accumulator
                     for(var kY = 0; kY * kernelYDilation < kernelHeight; kY++)
                     {

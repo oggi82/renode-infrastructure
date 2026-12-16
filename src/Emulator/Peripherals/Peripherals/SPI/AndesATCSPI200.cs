@@ -1,9 +1,10 @@
 //
-// Copyright (c) 2010-2025 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 //
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
 //
+using System;
 using System.Collections.Generic;
 
 using Antmicro.Renode.Core;
@@ -14,12 +15,11 @@ using Antmicro.Renode.Peripherals.Bus;
 
 namespace Antmicro.Renode.Peripherals.SPI
 {
-    public class AndesATCSPI200 : NullRegistrationPointPeripheralContainer<ISPIPeripheral>, IDoubleWordPeripheral, IKnownSize
+    public class AndesATCSPI200 : NullRegistrationPointPeripheralContainer<ISPIPeripheral>, IDoubleWordPeripheral, IKnownSize, ISPIController
     {
         public AndesATCSPI200(IMachine machine) : base(machine)
         {
             this.machine = machine;
-            sysbus = machine.GetSystemBus(this);
 
             IRQ = new GPIO();
             rxBuffer = new Queue<byte>();
@@ -33,6 +33,7 @@ namespace Antmicro.Renode.Peripherals.SPI
         {
             txTransferCounter = 0;
             rxTransferCounter = 0;
+            readTransferCount = 0;
             registers.Reset();
             IRQ.Unset();
         }
@@ -50,6 +51,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         public long Size => 0x100;
 
         public GPIO IRQ { get; private set; }
+
+        public event Action<(byte pico, byte poci), IPeripheral> BytesExchanged;
 
         private Dictionary<long, DoubleWordRegister> DefineRegisters()
         {
@@ -118,7 +121,9 @@ namespace Antmicro.Renode.Peripherals.SPI
                         name: "Transfer count for read transaction (SPI data)")
                 },
                 {(long)Registers.TransferControl, new DoubleWordRegister(this)
-                    .WithTag("RdTranCnt (Transfer count for read data)", 0, 8)
+                    .WithValueField(0, 8,
+                        writeCallback: (_, val) => readTransferCount = val + 1,
+                        name: "RdTranCnt (Transfer count for read data)")
                     .WithTag("DummyCnt (Dummy data count)", 9, 2)
                     .WithTaggedFlag("TokenValue (Token value (M-Mode only))", 11)
                     .WithTag("WrTranCnt (Transfer count write data)", 12, 9)
@@ -344,19 +349,27 @@ namespace Antmicro.Renode.Peripherals.SPI
             // Transmit command byte to the slave
             if(isCommandPhaseEnabled.Value)
             {
-                TransmitByte(data);
+                TransmitCmdOrAddr(data);
                 if(isAddressPhaseEnabled.Value)
                 {
-                    TransmitByte((byte)spiAddress.Value);
-                    TransmitByte((byte)(spiAddress.Value >> 8));
-                    TransmitByte((byte)(spiAddress.Value >> 16));
+                    TransmitCmdOrAddr((byte)spiAddress.Value);
+                    TransmitCmdOrAddr((byte)(spiAddress.Value >> 8));
+                    TransmitCmdOrAddr((byte)(spiAddress.Value >> 16));
                     isSpiAddressAssigned = false;
+                }
+                if(IsReadOnlyTransaction || IsReadWriteTransaction)
+                {
+                    for(ulong i = 0; i < readTransferCount; i++)
+                    {
+                        // Sending any value would work to receive a response. Repeating `data` is a pattern that might help for debugging.
+                        TransmitByte(data);
+                    }
                 }
             }
             else
             {
                 this.Log(LogLevel.Warning, "Command mode is not enabled, writing dummy byte.");
-                RegisteredPeripheral.Transmit(data);
+                SPITransmission(data);
                 txThresholdInterrupt.Value = (ulong)txBuffer.Count <= txBufferThreshold.Value;
             }
         }
@@ -364,10 +377,10 @@ namespace Antmicro.Renode.Peripherals.SPI
         private void TransmitDataDMA(byte data)
         {
             // Transmit command byte to the slave
-            RegisteredPeripheral.Transmit(data);
-            foreach(var b in sysbus.ReadBytes(spiAddress.Value, (int)txTransferDataCount.Value))
+            SPITransmission(data);
+            foreach(var b in BusController.ReadBytes(spiAddress.Value, (int)txTransferDataCount.Value))
             {
-                RegisteredPeripheral.Transmit(b);
+                SPITransmission(b);
             }
             transactionEndInterrupt.Value = IsWriteOnlyTransaction && IsTxCountTransferred;
         }
@@ -375,13 +388,19 @@ namespace Antmicro.Renode.Peripherals.SPI
         private void ReceiveDataDMA(byte data)
         {
             // Transmit command byte to the slave
-            RegisteredPeripheral.Transmit(data);
+            SPITransmission(data);
             for(var i = 0; i < (int)rxTransferDataCount.Value; i++)
             {
-                rxBuffer.Enqueue(RegisteredPeripheral.Transmit(0));
+                rxBuffer.Enqueue(SPITransmission(0));
             }
-            sysbus.WriteBytes(rxBuffer.ToArray(), spiAddress.Value);
+            BusController.WriteBytes(rxBuffer.ToArray(), spiAddress.Value);
             transactionEndInterrupt.Value = (IsReadOnlyTransaction && IsRxCountTransferred) || (rxBuffer.Count == 0);
+        }
+
+        private void TransmitCmdOrAddr(byte data)
+        {
+            this.Log(LogLevel.Noisy, "Transmitting byte 0x{0:X}", data);
+            SPITransmission(data);
         }
 
         private void TransmitByte(byte data)
@@ -392,7 +411,7 @@ namespace Antmicro.Renode.Peripherals.SPI
                 return;
             }
             this.Log(LogLevel.Noisy, "Transmitting byte 0x{0:X}", data);
-            var received = RegisteredPeripheral.Transmit(data);
+            var received = SPITransmission(data);
             if(IsReadOnlyTransaction || IsReadWriteTransaction)
             {
                 rxBuffer.Enqueue(received);
@@ -415,6 +434,13 @@ namespace Antmicro.Renode.Peripherals.SPI
             transactionEndInterrupt.Value = (IsReadOnlyTransaction && IsRxCountTransferred) || (rxBuffer.Count == 0);
             rxTransferCounter += 1;
             return result;
+        }
+
+        private byte SPITransmission(byte data)
+        {
+            var received = RegisteredPeripheral.Transmit(data);
+            BytesExchanged?.Invoke((data, received), RegisteredPeripheral);
+            return received;
         }
 
         private bool IsReadOnlyTransaction => (transferMode.Value == TransferMode.ReadOnly);
@@ -451,10 +477,10 @@ namespace Antmicro.Renode.Peripherals.SPI
         private IFlagRegisterField transactionEndInterruptEnabled;
         private ulong txTransferCounter;
         private ulong rxTransferCounter;
+        private ulong readTransferCount;
         private bool isSpiAddressAssigned;
 
         private readonly DoubleWordRegisterCollection registers;
-        private readonly IBusController sysbus;
         private readonly IMachine machine;
         private readonly Queue<byte> rxBuffer;
         private readonly Queue<byte> txBuffer;

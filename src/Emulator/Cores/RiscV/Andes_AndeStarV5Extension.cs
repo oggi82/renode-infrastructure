@@ -8,7 +8,6 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
-using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Utilities;
 
 using Endianess = ELFSharp.ELF.Endianess;
@@ -19,8 +18,8 @@ namespace Antmicro.Renode.Peripherals.CPU
     {
         public Andes_AndeStarV5Extension(IMachine machine, BaseRiscV cpu)
         {
-            this.bus = machine.SystemBus;
             this.cpu = cpu;
+            this.machine = machine;
 
             cpu.RegisterCSR((ushort)CustomCSR.MachineMiscellaneousControl, () => machineMiscellaneousControlValue, value =>
             {
@@ -30,7 +29,13 @@ namespace Antmicro.Renode.Peripherals.CPU
 
             // stub CSRs to make software happy
             cpu.RegisterCSR((ushort)CustomCSR.MachineExtendedStatus, () => 0x0, value => { cpu.Log(LogLevel.Warning, "Writing to the Machine Extended Status CSR (0x7c4) is currently not supported"); });
-            cpu.RegisterCSR((ushort)CustomCSR.MachineCacheControl, () => 0xffffffff, value => { cpu.Log(LogLevel.Warning, "Writing to the Machine Cache Control CSR (0x7ca) is currently not supported"); });
+            cpu.RegisterCSR((ushort)CustomCSR.MachineCacheControl, () => machineCacheControlValue, value =>
+            {
+                // Caches are not modelled, so report coherence enable/disable as completing immediately.
+                machineCacheControlValue = MaskAddress(value);
+                BitHelper.ReplaceBits(ref machineCacheControlValue, value, 1,
+                    destinationPosition: CacheControlCoherenceStatusBit, sourcePosition: CacheControlCoherenceEnableBit);
+            }, "mcache_ctl");
             cpu.RegisterCSRStub((ushort)CustomCSR.MachineCacheControlBeginAddress, "MCCTLBEGINADDR");
             cpu.RegisterCSRStub((ushort)CustomCSR.MachineCacheControlCommand, "MCCTLCOMMAND");
             cpu.RegisterCSRStub((ushort)CustomCSR.MachineCacheControlData, "MCCTLDATA");
@@ -137,6 +142,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public void Reset()
         {
+            machineCacheControlValue = 0;
             stackProtectionControl = 0;
             stackPointerBound = MaskAddress(ulong.MaxValue);
             stackPointerBase = MaskAddress(ulong.MaxValue);
@@ -296,15 +302,15 @@ namespace Antmicro.Renode.Peripherals.CPU
             switch(width)
             {
             case AccessWidth.Byte:
-                data = bus.ReadByte(memoryOffset, cpu);
+                data = cpu.Bus.ReadByte(memoryOffset, cpu);
                 valueBits = 8;
                 break;
             case AccessWidth.Word:
-                data = bus.ReadWord(memoryOffset, cpu);
+                data = cpu.Bus.ReadWord(memoryOffset, cpu);
                 valueBits = 16;
                 break;
             case AccessWidth.DoubleWord:
-                data = bus.ReadDoubleWord(memoryOffset, cpu);
+                data = cpu.Bus.ReadDoubleWord(memoryOffset, cpu);
                 valueBits = 32;
                 break;
             default:
@@ -333,13 +339,13 @@ namespace Antmicro.Renode.Peripherals.CPU
             switch(width)
             {
             case AccessWidth.Byte:
-                bus.WriteByte(memoryOffset, (byte)regValue, cpu);
+                cpu.Bus.WriteByte(memoryOffset, (byte)regValue, cpu);
                 break;
             case AccessWidth.Word:
-                bus.WriteWord(memoryOffset, (ushort)regValue, cpu);
+                cpu.Bus.WriteWord(memoryOffset, (ushort)regValue, cpu);
                 break;
             case AccessWidth.DoubleWord:
-                bus.WriteDoubleWord(memoryOffset, regValue, cpu);
+                cpu.Bus.WriteDoubleWord(memoryOffset, regValue, cpu);
                 break;
             default:
                 cpu.Log(LogLevel.Error, "Invalid memory access type: {0}", width);
@@ -488,6 +494,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         private bool IsBigEndian => cpu.Endianness == Endianess.BigEndian;
 
         private ulong machineMiscellaneousControlValue;
+        private ulong machineCacheControlValue;
 
         private ulong stackProtectionControl;
         private ulong stackPointerBound;
@@ -504,10 +511,12 @@ namespace Antmicro.Renode.Peripherals.CPU
         private bool performanceRegistered;
 
         private readonly BaseRiscV cpu;
-        private readonly IBusController bus;
+        private readonly IMachine machine;
 
         private const int AllowUnalignedAccessesBit = 6;
         private const int MemoryOperationsImpliedRegister = 3;
+        private const int CacheControlCoherenceEnableBit = 19;
+        private const int CacheControlCoherenceStatusBit = 20;
 
         private enum AccessWidth
         {

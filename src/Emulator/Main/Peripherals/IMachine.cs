@@ -60,7 +60,9 @@ namespace Antmicro.Renode.Core
 
         IEnumerable<PeripheralTreeEntry> GetRegisteredPeripherals();
 
-        IBusController GetSystemBus(IBusPeripheral peripheral);
+        IBusController GetBusControllerByName(string name);
+
+        IBusController GetSystemBus(IPeripheral peripheral);
 
         void HandleTimeDomainEvent<T>(Action<T> handler, T handlerArgument, TimeStamp eventTime, Action postAction = null);
 
@@ -92,7 +94,7 @@ namespace Antmicro.Renode.Core
 
         void RegisterAsAChildOf(IPeripheral peripheralParent, IPeripheral peripheralChild, IRegistrationPoint registrationPoint);
 
-        IBusController RegisterBusController(IBusPeripheral peripheral, IBusController controller);
+        void RegisterBusController(IPeripheral peripheral, IBusController controller);
 
         void RequestReset();
 
@@ -126,7 +128,9 @@ namespace Antmicro.Renode.Core
 
         bool TryGetAnyName(IPeripheral peripheral, out string name);
 
-        bool TryGetBusController(IBusPeripheral peripheral, out IBusController controller);
+        bool TryGetBusController(IPeripheral peripheral, out IBusController controller);
+
+        bool TryGetCurrentCPU(out ICPU cpu);
 
         bool TryGetByName<T>(string name, out T peripheral, out string longestMatch) where T : class, IPeripheral;
 
@@ -166,6 +170,7 @@ namespace Antmicro.Renode.Core
 
         string UserState { get; set; }
 
+        [Obsolete(SystemBusObsoleteMessage)]
         IBusController SystemBus { get; }
 
         IPeripheralsGroupsManager PeripheralsGroups { get; }
@@ -199,5 +204,10 @@ namespace Antmicro.Renode.Core
         event Action<IMachine> RealTimeClockModeChanged;
 
         event Action<IMachine, MachineStateChangedEventArgs> StateChanged;
+
+        const string SystemBusObsoleteMessage =
+            // `nameof` isn't used for `SystemBus` because it triggers this very message that the property is obsolete.
+            $"Machine's `SystemBus` property is going to be removed; use `{nameof(GetSystemBus)}(IPeripheral peripheral)` " +
+            $"in code related to a specific peripheral and `{nameof(GetBusControllerByName)}(string name)` otherwise";
     }
 }
