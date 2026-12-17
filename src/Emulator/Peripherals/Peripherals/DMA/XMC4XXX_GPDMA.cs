@@ -49,7 +49,6 @@ namespace Antmicro.Renode.Peripherals.DMA
             this.firstDlrLine = firstDlrLine;
             this.numberOfChannels = numberOfChannels;
             this.hasExtendedChannels = firstDlrLine == 0;
-            bus = machine.GetSystemBus(this);
 
             IRQ = new GPIO();
             RegistersCollection = new DoubleWordRegisterCollection(this);
@@ -363,7 +362,7 @@ namespace Antmicro.Renode.Peripherals.DMA
         }
 
         private readonly IMachine machine;
-        private readonly IBusController bus;
+        private IBusController bus => machine.GetSystemBus(this); // lazy: the peripheral is not registered in the machine yet while constructing
         private readonly XMC4XXX_DLR dlr;
         private readonly int firstDlrLine;
         private readonly int numberOfChannels;
