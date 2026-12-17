@@ -689,7 +689,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             this.Log(LogLevel.Info, "Watchdog reset requested");
             pendingResetCause = ResetCauseWatchdog;
             warmResetPending = true;
-            machine.RequestReset();
+            Machine.RequestReset();
         }
 
         private void EnterHibernate()
@@ -708,7 +708,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             hibernating = true;
             hibernateWakeup = false;
             hibernateStatus |= HibernateStatusOutput;
-            foreach(var cpu in machine.SystemBus.GetCPUs().OfType<ICPU>())
+            foreach(var cpu in Machine.SystemBus.GetCPUs().OfType<ICPU>())
             {
                 cpu.IsHalted = true;
             }
@@ -734,11 +734,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             hibernateWakeup = true;
             warmResetPending = true;
             pendingResetCause = ResetCausePowerOn;
-            foreach(var cpu in machine.SystemBus.GetCPUs().OfType<ICPU>())
+            foreach(var cpu in Machine.SystemBus.GetCPUs().OfType<ICPU>())
             {
                 cpu.IsHalted = false;
             }
-            machine.RequestReset();
+            Machine.RequestReset();
         }
 
         // Keeps the SysTick of the NVIC running at the CPU clock: fCPU = fSYS / (CPUDIV + 1), fSYS = (OFI or PLL) / (SYSDIV + 1)

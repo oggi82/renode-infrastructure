@@ -359,7 +359,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                 for(var i = 0; i < eventKindCount; i++)
                 {
                     var kind = (EventKind)i;
-                    var timer = new LimitTimer(unit.machine.ClockSource, 1000000, unit, $"slice{index}_{kind}", direction: Direction.Ascending, workMode: WorkMode.Periodic, eventEnabled: true);
+                    var timer = new LimitTimer(unit.Machine.ClockSource, 1000000, unit, $"slice{index}_{kind}", direction: Direction.Ascending, workMode: WorkMode.Periodic, eventEnabled: true);
                     timer.LimitReached += () => OnTimerEvent(kind);
                     timers[i] = timer;
                 }
@@ -368,7 +368,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                 for(var i = 0; i < 4; i++)
                 {
                     var gate = i;
-                    var timer = new LimitTimer(unit.machine.ClockSource, 1000000, unit, $"slice{index}_deadtime{i}", direction: Direction.Ascending, workMode: WorkMode.OneShot, eventEnabled: true);
+                    var timer = new LimitTimer(unit.Machine.ClockSource, 1000000, unit, $"slice{index}_deadtime{i}", direction: Direction.Ascending, workMode: WorkMode.OneShot, eventEnabled: true);
                     timer.LimitReached += () => OnDeadTimeElapsed(gate);
                     deadTimeTimers[i] = timer;
                 }
