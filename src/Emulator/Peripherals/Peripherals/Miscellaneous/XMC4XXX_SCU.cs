@@ -203,6 +203,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             DefineHibernateRegisters();
             DefineResetRegisters();
             DefineClockRegisters();
+            DefineClockGatingRegisters();
             DefineOscillatorAndPllRegisters();
         }
 
@@ -594,6 +595,26 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 .WithReservedBits(10, 22);
         }
 
+        // Peripheral clock gating (CGATSTAT/CGATSET/CGATCLR 0-2, XMC4700/XMC4800 reference manual 11.x): a set bit gates the clock.
+        // Reset value 0 = all clocks enabled. Only stored; the peripheral models do not stop while gated.
+        private void DefineClockGatingRegisters()
+        {
+            DefineSetClear(Registers.CgatStatus0, "CGAT0", Registers.CgatSet0, Registers.CgatClear0,
+                () => clockGating[0],
+                bits => clockGating[0] |= bits,
+                bits => clockGating[0] &= ~bits);
+
+            DefineSetClear(Registers.CgatStatus1, "CGAT1", Registers.CgatSet1, Registers.CgatClear1,
+                () => clockGating[1],
+                bits => clockGating[1] |= bits,
+                bits => clockGating[1] &= ~bits);
+
+            DefineSetClear(Registers.CgatStatus2, "CGAT2", Registers.CgatSet2, Registers.CgatClear2,
+                () => clockGating[2],
+                bits => clockGating[2] |= bits,
+                bits => clockGating[2] &= ~bits);
+        }
+
         // Defines the STAT/SET/CLR register triple used throughout the SCU: writing 1 to SET sets, writing 1 to CLR clears the status bit.
         // The order of the SET and CLR registers differs between the blocks (HDSTAT is followed by HDCLR, then HDSET).
         private void DefineSetClear(Registers statusRegister, string name, Registers setRegister, Registers clearRegister,
@@ -629,6 +650,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             usbPowerStatus = 0;
             lockupResetEnabled = false;
             clockStatus = 0;
+            Array.Clear(clockGating, 0, clockGating.Length);
             Array.Copy(PeripheralResetValues, peripheralReset, PeripheralResetRegisterCount);
             serviceRequestRaw = 0;
             serviceRequestMask = 0;
@@ -826,6 +848,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // clocks and peripheral resets
         private uint clockStatus;
+        private readonly uint[] clockGating = new uint[3];
         private readonly uint[] peripheralReset = new uint[PeripheralResetRegisterCount];
 
         private readonly NVIC nvic;
@@ -957,6 +980,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             ExternalClockControl = 0x628,
             SleepControl = 0x630,
             DeepSleepControl = 0x634,
+            CgatStatus0 = 0x640,
+            CgatSet0 = 0x644,
+            CgatClear0 = 0x648,
+            CgatStatus1 = 0x64C,
+            CgatSet1 = 0x650,
+            CgatClear1 = 0x654,
+            CgatStatus2 = 0x658,
+            CgatSet2 = 0x65C,
+            CgatClear2 = 0x660,
 
             OscillatorHighPerformanceStatus = 0x700,
             OscillatorHighPerformanceControl = 0x704,
